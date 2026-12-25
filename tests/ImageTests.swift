@@ -4,19 +4,23 @@ import Testing
 @testable import BonfireApp
 @testable import BonfireKit
 
+/// Keeps the size it is given; macOS shrinks a window with a title bar to the screen, and the one in CI is small.
+private final class FixedWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 /// Draws every screen in a real window. With SNAPSHOTS=<folder>, saves the images, which are the ones in the README.
 @MainActor
 struct ImageTests {
     private func draw(_ name: String, _ model: LibraryModel, dark: Bool = false, size: CGSize = CGSize(width: 1280, height: 860)) async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
-        let window = NSWindow(
+        let window = FixedWindow(
             contentRect: CGRect(origin: CGPoint(x: -4000, y: 0), size: size),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.alignButtonsWithBar()
         window.alignButtonsWithBar()
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: LibraryView(model: model))
@@ -33,7 +37,7 @@ struct ImageTests {
         let frame = try #require(window.contentView?.superview)
         let image = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
         frame.cacheDisplay(in: frame.bounds, to: image)
-        #expect(image.pixelsWide >= Int(size.width))
+        #expect(frame.bounds.size == size)
         guard let folder = ProcessInfo.processInfo.environment["SNAPSHOTS"] else { return }
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appending(path: "\(name).png"))
