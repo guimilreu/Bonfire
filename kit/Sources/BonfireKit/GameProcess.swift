@@ -17,6 +17,11 @@ public enum GameProcess {
         }
         let existing = env["WINEDLLOVERRIDES"].map { $0 + ";" } ?? ""
         env["WINEDLLOVERRIDES"] = existing + disabled.joined(separator: ",") + "=d"
+        // Threads wait for each other inside the game instead of asking the wineserver. Every process of a prefix has
+        // to agree on this. An engine without the msync patch ignores it.
+        if env["WINEMSYNC"] == nil {
+            env["WINEMSYNC"] = "1"
+        }
         // Lowest latency profile by default. In the probe it cut the time from Present to the screen from 68 to 19 ms.
         if env["DXMT_CONFIG"] == nil {
             env["DXMT_CONFIG"] = GraphicsProfile().configLines.joined(separator: ";")

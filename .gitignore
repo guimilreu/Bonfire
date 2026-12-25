@@ -7,4 +7,6 @@ runtime/dist/
 runtime/toolchains/
 lab/dx11-probe/probe.exe
 lab/dx12-probe/probe.exe
+lab/sync-probe/probe.exe
+lab/load-probe/probe.exe
 lab/results/
