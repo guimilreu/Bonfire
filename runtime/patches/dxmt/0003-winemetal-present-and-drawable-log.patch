@@ -1,0 +1,76 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2776e47..d26c7a7 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1300,9 +1300,34 @@ _MTLBuffer_didModifyRange(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* DXMT_PRESENT_LOG=<unix path>: one CSV row per presented drawable, with the time the present was
++   encoded and the time the drawable reached the display (0 when it was dropped). */
++static FILE *present_log;
++
++static void
++log_drawable_presentation(id<MTLDrawable> drawable) {
++  static dispatch_once_t once;
++  static atomic_uint_fast64_t next_seq;
++  dispatch_once(&once, ^{
++    const char *path = getenv("DXMT_PRESENT_LOG");
++    if (path && (present_log = fopen(path, "w")))
++      fputs("seq,encoded_s,presented_s\n", present_log);
++  });
++  if (!present_log)
++    return;
++  uint64_t seq = atomic_fetch_add(&next_seq, 1);
++  CFTimeInterval encoded = CACurrentMediaTime();
++  [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
++    fprintf(present_log, "%llu,%.6f,%.6f\n", (unsigned long long)seq, encoded, presented.presentedTime);
++    if (seq % 64 == 0)
++      fflush(present_log);
++  }];
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
++  log_drawable_presentation((id<MTLDrawable>)params->arg);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -1310,6 +1335,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  log_drawable_presentation((id<MTLDrawable>)params->arg0);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+@@ -1633,6 +1659,7 @@ _MetalLayer_setProps(void *obj) {
+     layer.displaySyncEnabled = props->display_sync_enabled;
+     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
++    layer.maximumDrawableCount = props->maximum_drawable_count == 2 ? 2 : 3;
+   });
+   return STATUS_SUCCESS;
+ }
+@@ -1650,6 +1677,7 @@ _MetalLayer_getProps(void *obj) {
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
++  props->maximum_drawable_count = layer.maximumDrawableCount;
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 97fffc7..e5968e9 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1773,6 +1773,8 @@ struct WMTLayerProps {
+   bool display_sync_enabled;
+   bool framebuffer_only;
+   enum WMTPixelFormat pixel_format;
++  /* 2 or 3; fewer drawables means fewer finished frames waiting to be displayed */
++  uint32_t maximum_drawable_count;
+ };
+ 
+ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);

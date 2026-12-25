@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The engine is not built here: LLVM, Wine, and DXMT take too long for every push.
+  app:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: for script in app/*.sh runtime/scripts/*.sh lab/*/*.sh; do bash -n "$script" || exit 1; done
+      - run: swift build
+      - run: app/bundle.sh

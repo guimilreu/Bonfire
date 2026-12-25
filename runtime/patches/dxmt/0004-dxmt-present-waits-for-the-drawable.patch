@@ -1,0 +1,160 @@
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..fd1b2ef 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -162,6 +162,8 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+   ready_for_commit.notify_one();
++
++  argument_encoding_ctx.prefetchDrawable();
+ }
+ 
+ uint32_t
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..8314c61 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1102,6 +1102,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+       else
+         cmdbuf.presentDrawable(drawable);
++      pending_prefetch_ = data->presenter;
+       data->~PresentData();
+       break;
+     }
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..1cbdd58 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -667,6 +667,16 @@ public:
+ 
+   void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
+ 
++  /* called once the command buffer of the current chunk is committed */
++  void
++  prefetchDrawable() {
++    if (pending_prefetch_ != nullptr) {
++      pending_prefetch_->prefetchDrawable();
++      pending_prefetch_ = nullptr;
++    }
++  }
++  Rc<Presenter> pending_prefetch_;
++
+   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
+ 
+   void upscaleTemporal(
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04..56e1be1 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -3,6 +3,7 @@
+ #include "Metal.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "config/config.hpp"
+ #include "util_likely.hpp"
+ 
+ 
+@@ -17,6 +18,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
++  layer_props_.maximum_drawable_count = Config::getInstance().getOption<int32_t>("d3d11.maxDrawableCount", 3);
+   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
+ 
+@@ -156,7 +158,26 @@ Presenter::encodeCommands(
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+-  auto drawable = layer_.nextDrawable();
++  if (presenting_drawable_ != nullptr) {
++    presenting_drawable_.release();
++    presenting_drawable_ = {};
++  }
++  WMT::MetalDrawable drawable;
++  if (prefetched_drawable_ != nullptr) {
++    auto texture = prefetched_drawable_.texture();
++    // the layer may have been reconfigured after the drawable was acquired
++    if (texture.width() == (uint64_t)layer_props_.drawable_width &&
++        texture.height() == (uint64_t)layer_props_.drawable_height &&
++        texture.pixelFormat() == layer_props_.pixel_format) {
++      drawable = prefetched_drawable_;
++      presenting_drawable_ = prefetched_drawable_;
++    } else {
++      prefetched_drawable_.release();
++    }
++    prefetched_drawable_ = {};
++  }
++  if (drawable == nullptr)
++    drawable = layer_.nextDrawable();
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+@@ -185,6 +206,23 @@ Presenter::encodeCommands(
+   return drawable;
+ }
+ 
++void
++Presenter::prefetchDrawable() {
++  if (!prefetch_enabled_)
++    return;
++  prefetched_drawable_ = layer_.nextDrawable();
++  if (prefetched_drawable_ != nullptr)
++    prefetched_drawable_.retain();
++  drawable_ready_.signal(++prefetch_count_);
++}
++
++Presenter::~Presenter() {
++  if (prefetched_drawable_ != nullptr)
++    prefetched_drawable_.release();
++  if (presenting_drawable_ != nullptr)
++    presenting_drawable_.release();
++}
++
+ void
+ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
+   auto pool = WMT::MakeAutoreleasePool();
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 77eb35c..43cae75 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -65,6 +65,24 @@ public:
+ 
+   PresentState synchronizeLayerProperties();
+ 
++  /**
++  Low latency pacing: right after a frame is committed the encoding thread acquires the drawable
++  of the next one, and the thread calling Present is held until that drawable exists. Without it
++  a finished frame waits in the queue for a drawable, with its input already sampled.
++  */
++  void enableDrawablePrefetch() { prefetch_enabled_ = true; }
++
++  /* encoding thread, after the command buffer holding the present is committed */
++  void prefetchDrawable();
++
++  /* thread calling Present */
++  void waitForDrawable() {
++    if (prefetch_enabled_)
++      drawable_ready_.wait(frame_requested_);
++  }
++
++  ~Presenter();
++
+   WMT::MetalDrawable encodeCommands(
+       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+@@ -95,5 +113,11 @@ private:
+   std::atomic_flag pso_valid = 0;
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
++  bool prefetch_enabled_ = false;
++  uint64_t prefetch_count_ = 0;
++  CpuFence drawable_ready_ = 0;
++  /* both are retained, and only touched by the encoding thread */
++  WMT::MetalDrawable prefetched_drawable_;
++  WMT::MetalDrawable presenting_drawable_;
+ };
+ } // namespace dxmt
+\ No newline at end of file

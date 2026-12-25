@@ -1,0 +1,127 @@
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 53559c8..195facb 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -25,6 +25,7 @@
+ #include "dxmt_presenter.hpp"
+ #include <atomic>
+ #include <cfloat>
++#include <cstdio>
+ #include <format>
+ 
+ /**
+@@ -147,6 +148,9 @@ public:
+                                  pDevice->GetDXMTDevice().queue().cmd_library,
+                                  scale_factor, desc_.SampleDesc.Count));
+ 
++    if (Config::getInstance().getOption<bool>("d3d11.waitForDrawable", false))
++      presenter->enableDrawablePrefetch();
++
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
+                                          DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+@@ -180,6 +184,15 @@ public:
+ 
+     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
+ 
++    if (auto path = env::getEnvVar("DXMT_FRAME_LOG"); !path.empty()) {
++      frame_log_ = std::fopen(path.c_str(), "w");
++      if (frame_log_)
++        std::fputs("frame,t_ns,commit_ns,sync_ns,encode_prepare_ns,encode_flush_ns,drawable_block_ns,"
++                   "present_latency_ns,latency,cmdbufs,present_to_encode_ns\n", frame_log_);
++      else
++        WARN("DXMT_FRAME_LOG: failed to open ", path);
++    }
++
+     backbuffer_desc_ = D3D11_TEXTURE2D_DESC1 {
+       .Width = desc_.Width,
+       .Height = desc_.Height,
+@@ -210,6 +223,8 @@ public:
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
++    if (frame_log_)
++      std::fclose(frame_log_);
+   };
+ 
+   HRESULT
+@@ -741,6 +756,7 @@ public:
+     if (SyncInterval > 4)
+       return DXGI_ERROR_INVALID_CALL;
+ 
++    auto present_called = clock::now();
+     HRESULT hr = S_OK;
+     bool window_minimized = wsi::isMinimized(hWnd);
+     if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
+@@ -781,7 +797,7 @@ public:
+     }
+     if constexpr (EnableMetalFX) {
+       chunk->emitcc([
+-        this, vsync_duration, backbuffer = backbuffer_->texture(),
++        this, vsync_duration, present_called, backbuffer = backbuffer_->texture(),
+         sync_state = SyncFrame(++presentation_count_),
+         upscaled = upscaled_backbuffer_->texture(),
+         scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+@@ -795,17 +811,17 @@ public:
+         ctx.upscale(backbuffer, upscaled, scaler);
+         ctx.present(upscaled, presenter, vsync_duration, state.metadata);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
++        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId(), present_called);
+       });
+     } else {
+       chunk->emitcc([
+-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
++        this, vsync_duration, present_called, state = presenter->synchronizeLayerProperties(),
+         sync_state = SyncFrame(++presentation_count_),
+         backbuffer = backbuffer_->texture()
+       ](ArgumentEncodingContext &ctx) mutable {
+         ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
++        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId(), present_called);
+       });
+     }
+     device_context_->Commit();
+@@ -813,13 +829,32 @@ public:
+     lock.unlock(); // since PresentBoundary() will and should only stall current thread
+ 
+     cmd_queue.PresentBoundary();
++    presenter->waitForDrawable();
+ 
+     return hr;
+   };
+ 
+-  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
++  void UpdateStatistics(
++      const FrameStatisticsContainer &statistics, uint64_t frame_id, clock::time_point present_called
++  ) {
+     hud.begin();
+     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
++    if (frame_log_) {
++      // One row per present. t_ns and present_to_encode_ns belong to the frame being presented now;
++      // the other columns are the finished statistics of the frame before it.
++      auto ns = [](clock::duration d) {
++        return (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
++      };
++      std::fprintf(
++          frame_log_, "%llu,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%u,%u,%lld\n", (unsigned long long)frame_id,
++          ns(clock::now().time_since_epoch()), ns(frame.commit_interval), ns(frame.sync_interval),
++          ns(frame.encode_prepare_interval), ns(frame.encode_flush_interval), ns(frame.drawable_blocking_interval),
++          ns(frame.present_latency_interval), frame.latency, frame.command_buffer_count,
++          ns(clock::now() - present_called)
++      );
++      if (frame_id % 64 == 0)
++        std::fflush(frame_log_);
++    }
+     auto &average = statistics.average();
+     Flags<FeatureCompatibility> flags = frame.compatibility_flags;
+     char text[] = "---------------------------";
+@@ -1082,6 +1117,7 @@ private:
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+   HUDState hud;
++  FILE *frame_log_ = nullptr;
+   Rc<Presenter> presenter;
+   ModeSetGuard modeset_guard_;
+   dxmt::mutex mutex_;

@@ -1,0 +1,91 @@
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 9420e17..45fa7b3 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2161,3 +2161,86 @@ void init_win_context(void)
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
+ }
++
++/***********************************************************************
++ * Bonfire: interface for DXMT.
++ *
++ * DXMT looks up the `macdrv_functions` symbol and expects the view model from
++ * before Wine 10, where every window had a client view. Here the view is
++ * created on demand as a client surface, like the Vulkan path does, and the
++ * surface pointer travels in the opaque fields that DXMT hands back to us.
++ */
++struct dxmt_win_data
++{
++    HWND          hwnd;
++    macdrv_window cocoa_window;
++    macdrv_view   cocoa_view;
++    macdrv_view   client_cocoa_view;
++};
++
++static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++{
++    struct dxmt_win_data *data;
++
++    if (!(data = calloc(1, sizeof(*data)))) return NULL;
++    data->hwnd = hwnd;
++    data->client_cocoa_view = (macdrv_view)macdrv_client_surface_create(hwnd);
++    return data;
++}
++
++static void dxmt_release_win_data(struct dxmt_win_data *data)
++{
++    free(data);
++}
++
++static macdrv_metal_view dxmt_view_create_metal_view(macdrv_view view, macdrv_metal_device device)
++{
++    struct macdrv_client_surface *surface = (struct macdrv_client_surface *)view;
++
++    if (!surface) return NULL;
++    if (!(surface->metal_view = macdrv_view_create_metal_view(surface->cocoa_view, device)))
++    {
++        client_surface_release(&surface->client);
++        return NULL;
++    }
++    return (macdrv_metal_view)surface;
++}
++
++static macdrv_metal_layer dxmt_view_get_metal_layer(macdrv_metal_view view)
++{
++    struct macdrv_client_surface *surface = (struct macdrv_client_surface *)view;
++    return macdrv_view_get_metal_layer(surface->metal_view);
++}
++
++static void dxmt_view_release_metal_view(macdrv_metal_view view)
++{
++    struct macdrv_client_surface *surface = (struct macdrv_client_surface *)view;
++    client_surface_release(&surface->client);
++}
++
++/* Same field order as `struct macdrv_functions_t` in winemetal_unix.c of DXMT. */
++__attribute__((visibility("default"))) const struct
++{
++    void *macdrv_init_display_devices;
++    struct dxmt_win_data *(*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct dxmt_win_data *data);
++    macdrv_window (*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
++    macdrv_metal_device (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(macdrv_metal_device d);
++    macdrv_metal_view (*macdrv_view_create_metal_view)(macdrv_view v, macdrv_metal_device d);
++    macdrv_metal_layer (*macdrv_view_get_metal_layer)(macdrv_metal_view v);
++    void (*macdrv_view_release_metal_view)(macdrv_metal_view v);
++    void *on_main_thread;
++} macdrv_functions =
++{
++    NULL,
++    dxmt_get_win_data,
++    dxmt_release_win_data,
++    macdrv_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    dxmt_view_create_metal_view,
++    dxmt_view_get_metal_layer,
++    dxmt_view_release_metal_view,
++    NULL,
++};
