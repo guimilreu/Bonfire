@@ -3,8 +3,9 @@
    2. frames: a full screen pass that is heavy on the GPU, as fast as it goes.
    The window always covers the screen, whatever the size of the image: macOS presents a smaller window through the
    compositor, which would be measured instead of the GPU.
-   Usage: probe.exe [shaders] [seconds] [width] [height] [work per pixel] [present]
-   With present 0, frames wait for the GPU but never go to the screen, which leaves its refresh out of the result. */
+   Usage: probe.exe [shaders] [seconds] [width] [height] [work per pixel] [present] [seed]
+   With present 0, frames wait for the GPU but never go to the screen, which leaves its refresh out of the result.
+   With the same seed the shaders are the same in every run, which measures the caches. */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
@@ -100,7 +101,7 @@ int main(int argc, char **argv)
     MSG msg;
 
     QueryPerformanceFrequency(&frequency);
-    srand(GetTickCount() ^ GetCurrentProcessId());
+    srand(argc > 7 ? atoi(argv[7]) : GetTickCount() ^ GetCurrentProcessId());
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "BonfireLoad";
