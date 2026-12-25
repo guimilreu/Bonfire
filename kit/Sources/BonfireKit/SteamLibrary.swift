@@ -15,7 +15,6 @@ public struct Game: Identifiable, Sendable, Equatable {
     public let playtimeMinutes: Int
     public let lastPlayed: Date?
     public let hero: URL?
-    public let logo: URL?
     public let cover: URL?
 }
 
@@ -34,6 +33,22 @@ public struct SteamLibrary: Sendable {
     }
 
     public var executable: URL { root.appending(path: "steam.exe") }
+
+    /// Changes when Steam writes something that `games()` reads. Much cheaper than reading it all again.
+    public func fingerprint() -> Int {
+        let fm = FileManager.default
+        let steamapps = root.appending(path: "steamapps")
+        let manifests = ((try? fm.contentsOfDirectory(at: steamapps, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "acf" }
+        let files = ["appcache/appinfo.vdf", "appcache/packageinfo.vdf", "appcache/librarycache"]
+            .map { root.appending(path: $0) }
+        var hasher = Hasher()
+        for file in files + playConfigs() + manifests.sorted(by: { $0.path < $1.path }) {
+            hasher.combine(file.path)
+            hasher.combine(modificationDate(file))
+        }
+        return hasher.finalize()
+    }
 
     /// Games of the account that signed in last, installed ones first and then by date of the last session.
     public func games() -> [Game] {
@@ -64,7 +79,6 @@ public struct SteamLibrary: Sendable {
                     playtimeMinutes: played[id]?.minutes ?? 0,
                     lastPlayed: played[id]?.last,
                     hero: art["library_hero.jpg"],
-                    logo: art["logo.png"],
                     cover: art["library_600x900.jpg"] ?? art["library_capsule.jpg"]
                 )
             )
@@ -100,14 +114,17 @@ public struct SteamLibrary: Sendable {
         return Set(ValveData.parsePackageInfo(data).filter { $0.key != 0 }.values.joined())
     }
 
-    private func playHistory() -> [Int: (minutes: Int, last: Date?)] {
+    /// The file with the play history of each account.
+    private func playConfigs() -> [URL] {
         let fm = FileManager.default
-        let userdata = root.appending(path: "userdata")
-        let configs = ((try? fm.contentsOfDirectory(at: userdata, includingPropertiesForKeys: nil)) ?? [])
+        return ((try? fm.contentsOfDirectory(at: root.appending(path: "userdata"), includingPropertiesForKeys: nil)) ?? [])
             .map { $0.appending(path: "config/localconfig.vdf") }
             .filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    private func playHistory() -> [Int: (minutes: Int, last: Date?)] {
         // More than one account in the same prefix: the last one used wins.
-        let newest = configs.max { modificationDate($0) < modificationDate($1) }
+        let newest = playConfigs().max { modificationDate($0) < modificationDate($1) }
         guard let newest, let text = try? String(contentsOf: newest, encoding: .utf8) else { return [:] }
 
         let apps = ValveData.parseText(text)["UserLocalConfigStore"]?["Software"]?["Valve"]?["Steam"]?["apps"]

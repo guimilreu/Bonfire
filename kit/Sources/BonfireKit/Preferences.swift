@@ -17,6 +17,13 @@ public struct GraphicsProfile: Codable, Equatable, Sendable {
 
     public init() {}
 
+    // Tolerant like Preferences: a profile saved before a setting existed keeps the rest.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        latency = try values.decodeIfPresent(Latency.self, forKey: .latency) ?? .lowest
+        frameLimit = try values.decodeIfPresent(Int.self, forKey: .frameLimit) ?? 0
+    }
+
     /// Lines in the format of the DXMT configuration file.
     public var configLines: [String] {
         var lines: [String]
@@ -33,6 +40,10 @@ public struct GraphicsProfile: Codable, Equatable, Sendable {
     }
 }
 
+public enum Look: String, Codable, Sendable {
+    case system, light, dark
+}
+
 /// Everything the user chose in the launcher, kept in a single file.
 public struct Preferences: Codable, Equatable, Sendable {
     public var favorites: Set<Int> = []
@@ -41,10 +52,11 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var opensFullScreen = true
     public var showsPerformanceHUD = false
     public var playsSounds = true
+    public var look = Look.system
 
-    private static let url = URL.applicationSupportDirectory.appending(path: "Bonfire/preferences.json")
+    private static let url = Storage.root.appending(path: "preferences.json")
     /// DXMT reads this file; games find it through the DXMT_CONFIG_FILE variable of Steam.
-    static let graphicsConfigURL = URL.applicationSupportDirectory.appending(path: "Bonfire/dxmt.conf")
+    static let graphicsConfigURL = Storage.root.appending(path: "dxmt.conf")
 
     public init() {}
 
@@ -57,6 +69,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         opensFullScreen = try values.decodeIfPresent(Bool.self, forKey: .opensFullScreen) ?? true
         showsPerformanceHUD = try values.decodeIfPresent(Bool.self, forKey: .showsPerformanceHUD) ?? false
         playsSounds = try values.decodeIfPresent(Bool.self, forKey: .playsSounds) ?? true
+        look = try values.decodeIfPresent(Look.self, forKey: .look) ?? .system
     }
 
     public static func load() -> Preferences {

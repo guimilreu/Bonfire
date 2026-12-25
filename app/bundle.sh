@@ -10,11 +10,7 @@ swift build --package-path "$ROOT" -c release --product BonfireApp
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/.build/release/BonfireApp" "$APP/Contents/MacOS/Bonfire"
 cp "$ROOT/app/Info.plist" "$APP/Contents/Info.plist"
-# The icon is a layered Icon Composer document; actool produces the Assets.car that macOS 26
-# draws with glass and light, and an .icns for older systems.
-xcrun actool "$ROOT/app/Bonfire.icon" --compile "$APP/Contents/Resources" --app-icon Bonfire \
-  --platform macosx --minimum-deployment-target 15.0 \
-  --output-partial-info-plist "$ROOT/.build/icon-partial.plist" >/dev/null
+cp "$ROOT/app/AppIcon.icns" "$APP/Contents/Resources/"
 # Unless the date of the bundle changes, Finder and the Dock keep showing the icon they had cached.
 touch "$APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"

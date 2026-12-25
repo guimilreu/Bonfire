@@ -2,6 +2,7 @@ import AppKit
 import BonfireKit
 import Foundation
 import Observation
+import SwiftUI
 
 /// What the user asked for, from the keyboard, the controller, or the mouse.
 enum Input {
@@ -40,13 +41,12 @@ enum Panel: Equatable {
 /// A row in a settings panel: it either switches between values or runs an action.
 struct SettingRow: Identifiable {
     enum Kind {
-        case choice(previous: @MainActor () -> Void, next: @MainActor () -> Void)
+        case choice(options: [String], index: Int, select: @MainActor (Int) -> Void)
         case action(@MainActor () -> Void)
     }
 
     let id: String
     let title: String
-    var value: String?
     var detail: String?
     let kind: Kind
 }
@@ -88,13 +88,16 @@ final class LibraryModel {
     var notice: String?
     /// Search text; nil while search is closed.
     private(set) var search: String?
-    private(set) var searchIndex = 0
     private(set) var isRefreshing = false
 
     private let library = SteamLibrary()
     private var client: SteamClient?
     private var pollTask: Task<Void, Never>?
     private var startedSteam = false
+    private var fingerprint: Int?
+    private var lastRead = Date.distantPast
+    /// Where to go back to when a search is closed without choosing.
+    private var selectionBeforeSearch: Int?
     private let sound = NavigationSound()
 
     private static let summariesURL = SessionLog.current.folder.appending(path: "summaries.json")
@@ -103,11 +106,35 @@ final class LibraryModel {
     /// A session shorter than this counts as a game that failed to open.
     private static let shortestRealSession: TimeInterval = 20
     private static let frameLimits = [0, 30, 60, 120]
+    /// Some art arrives without touching anything in the fingerprint.
+    private static let longestWithoutReading: TimeInterval = 60
+
+    /// False for a model with a fixed library, which never touches Steam.
+    private let isLive: Bool
+
+    init() {
+        isLive = true
+    }
+
+    /// A fixed library, for tests and for the images of the README.
+    init(
+        phase: Phase, games: [Game] = [], session: Session = .idle, summaries: [Int: SessionSummary] = [:],
+        preferences: Preferences = Preferences()
+    ) {
+        isLive = false
+        self.phase = phase
+        self.games = games
+        self.session = session
+        self.summaries = summaries
+        self.preferences = preferences
+        steamRunning = true
+    }
 
     // MARK: Library
 
     var visibleGames: [Game] {
-        switch filter {
+        if let search, !search.trimmingCharacters(in: .whitespaces).isEmpty { return matches(search) }
+        return switch filter {
         case .all: games.filter { !preferences.hidden.contains($0.id) }
         case .installed:
             games.filter { ($0.isInstalled || $0.downloadProgress != nil) && !preferences.hidden.contains($0.id) }
@@ -143,7 +170,7 @@ final class LibraryModel {
     // MARK: Lifecycle
 
     func start() {
-        guard pollTask == nil else { return }
+        guard isLive, pollTask == nil else { return }
         if let data = try? Data(contentsOf: Self.summariesURL),
             let saved = try? JSONDecoder().decode([Int: SessionSummary].self, from: data)
         {
@@ -155,10 +182,18 @@ final class LibraryModel {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
-                // While a game opens, the short interval catches a process that starts and dies right away.
-                let starting = if case .starting = self?.session { true } else { false }
-                try? await Task.sleep(for: .seconds(starting ? 1 : 2))
+                try? await Task.sleep(for: self?.pollInterval ?? .seconds(2))
             }
+        }
+    }
+
+    private var pollInterval: Duration {
+        switch session {
+        case .idle: .seconds(2)
+        // The short interval catches a process that starts and dies right away.
+        case .starting: .seconds(1)
+        // The game needs the processor more than the launcher does.
+        case .playing: .seconds(5)
         }
     }
 
@@ -168,25 +203,39 @@ final class LibraryModel {
             phase = .engineMissing
             return
         }
+        if case .playing = session, let game = sessionGame {
+            advanceSession(gameRunning: await Task.detached { client.isRunning(game) }.value)
+            return
+        }
         guard library.isSteamInstalled else {
             phase = .steamMissing
             return
         }
         let library = library
         let sessionGame = sessionGame
-        let (loaded, steamRunning, gameRunning) = await Task.detached {
-            (library.games(), client.isRunning, sessionGame.map(client.isRunning) ?? false)
+        let known = Date.now.timeIntervalSince(lastRead) < Self.longestWithoutReading ? fingerprint : nil
+        let (current, loaded, steamRunning, gameRunning) = await Task.detached {
+            let current = library.fingerprint()
+            return (
+                current, current == known ? nil : library.games(), client.isRunning,
+                sessionGame.map(client.isRunning) ?? false
+            )
         }.value
 
-        self.steamRunning = steamRunning
-        if loaded != games {
-            let hadGames = !games.isEmpty
-            games = loaded
-            if !hadGames {
-                preferences.writeGraphicsConfig(games: loaded)
+        if self.steamRunning != steamRunning { self.steamRunning = steamRunning }
+        if let loaded {
+            fingerprint = current
+            lastRead = .now
+            if loaded != games {
+                let hadGames = !games.isEmpty
+                games = loaded
+                if !hadGames {
+                    preferences.writeGraphicsConfig(games: loaded)
+                }
             }
         }
-        phase = loaded.isEmpty ? .needsLogin : .ready
+        let phase = games.isEmpty ? Phase.needsLogin : .ready
+        if self.phase != phase { self.phase = phase }
         // Steam stays up in the background so that Play responds at once and downloads keep going.
         if !steamRunning, !startedSteam {
             startedSteam = true
@@ -211,15 +260,16 @@ final class LibraryModel {
         switch (input, focus) {
         case (.left, .filters): stepFilter(-1)
         case (.right, .filters): stepFilter(1)
-        case (.down, .filters), (.confirm, .filters): setFocus(.shelf)
+        case (.down, .filters): setFocus(visibleGames.isEmpty ? .filters : .actions(0))
+        case (.confirm, .filters): setFocus(.shelf)
         case (.left, .shelf): move(-1)
         case (.right, .shelf): move(1)
-        case (.up, .shelf): setFocus(.filters)
-        case (.down, .shelf): setFocus(.actions(0))
+        case (.up, .shelf): setFocus(visibleGames.isEmpty ? .filters : .actions(0))
         case (.confirm, .shelf): primaryAction()
         case (.left, .actions(let index)): setFocus(.actions(max(index - 1, 0)))
         case (.right, .actions(let index)): setFocus(.actions(min(index + 1, 2)))
-        case (.up, .actions): setFocus(.shelf)
+        case (.up, .actions): setFocus(.filters)
+        case (.down, .actions): setFocus(.shelf)
         case (.confirm, .actions(let index)):
             switch index {
             case 0: primaryAction()
@@ -251,19 +301,28 @@ final class LibraryModel {
         case .down:
             panelRow = min(panelRow + 1, rows.count - 1)
             sound.move(enabled: preferences.playsSounds)
-        case .left:
-            if case .choice(let previous, _) = row.kind { previous() }
-        case .right:
-            if case .choice(_, let next) = row.kind { next() }
+        case .left: step(row, by: -1)
+        case .right: step(row, by: 1)
         case .confirm:
             switch row.kind {
-            case .choice(_, let next): next()
+            case .choice(let options, let index, let select): select((index + 1) % options.count)
             case .action(let action): action()
             }
             sound.confirm(enabled: preferences.playsSounds)
         case .back, .gameSettings, .appSettings:
             panel = .none
         default: break
+        }
+    }
+
+    /// Sideways: the next option of a choice, or the next button of a row of them.
+    private func step(_ row: SettingRow, by delta: Int) {
+        switch row.kind {
+        case .choice(let options, let index, let select):
+            guard options.indices.contains(index + delta) else { return }
+            select(index + delta)
+        case .action:
+            handlePanel(delta > 0 ? .down : .up)
         }
     }
 
@@ -289,6 +348,10 @@ final class LibraryModel {
     }
 
     func select(_ game: Game) {
+        if search != nil {
+            choose(game)
+            return
+        }
         selectedID = game.id
         focus = .shelf
         notice = nil
@@ -298,13 +361,6 @@ final class LibraryModel {
         if !usesPointer {
             usesPointer = true
         }
-    }
-
-    /// Moves along the shelf for the mouse: scrolling, or the arrows at the ends.
-    func step(_ delta: Int) {
-        guard panel == .none, phase == .ready else { return }
-        focus = .shelf
-        move(delta)
     }
 
     func play(_ game: Game) {
@@ -350,41 +406,40 @@ final class LibraryModel {
 
     // MARK: Search
 
-    /// Games whose name matches the search text: first those that start with it, then those that contain it.
-    var searchResults: [Game] {
-        guard let query = search?.lowercased().trimmingCharacters(in: .whitespaces), !query.isEmpty else { return [] }
+    /// Games whose name matches: first those that start with the text, then those that contain it.
+    private func matches(_ search: String) -> [Game] {
+        let query = search.lowercased().trimmingCharacters(in: .whitespaces)
         let candidates = games.map { ($0, $0.name.lowercased()) }
         let starting = candidates.filter { $0.1.hasPrefix(query) }
         let containing = candidates.filter { !$0.1.hasPrefix(query) && $0.1.contains(query) }
-        return (starting + containing).prefix(8).map(\.0)
+        return (starting + containing).map(\.0)
     }
 
     func openSearch() {
-        guard panel == .none, phase == .ready else { return }
-        search = search ?? ""
-        searchIndex = 0
+        guard panel == .none, phase == .ready, search == nil else { return }
+        selectionBeforeSearch = selected?.id
+        search = ""
+        focus = .shelf
     }
 
     func closeSearch() {
         search = nil
+        selectedID = selectionBeforeSearch
     }
 
     /// Typing anywhere in the library opens search with what was typed.
     func type(_ characters: String) {
         guard panel == .none, phase == .ready else { return }
         usesPointer = false
+        openSearch()
         search = (search ?? "") + characters
-        searchIndex = 0
+        selectedID = visibleGames.first?.id
     }
 
     func deleteSearchCharacter() {
         guard let current = search, !current.isEmpty else { return }
         search = String(current.dropLast())
-        searchIndex = 0
-    }
-
-    func focusSearchResult(_ index: Int) {
-        searchIndex = index
+        selectedID = search == "" ? selectionBeforeSearch : visibleGames.first?.id
     }
 
     /// Moves the focus to the chosen game, switching tabs when it is not in the current one.
@@ -397,15 +452,12 @@ final class LibraryModel {
     }
 
     private func handleSearch(_ input: Input) {
-        let results = searchResults
         switch input {
-        case .up: searchIndex = max(searchIndex - 1, 0)
-        case .down: searchIndex = min(searchIndex + 1, max(results.count - 1, 0))
+        case .left: move(-1)
+        case .right: move(1)
         case .confirm:
-            if results.indices.contains(searchIndex) {
-                choose(results[searchIndex])
-            }
-        case .back: search = nil
+            if let game = selected { choose(game) }
+        case .back: closeSearch()
         default: break
         }
     }
@@ -538,6 +590,19 @@ final class LibraryModel {
         }
     }
 
+    /// nil follows the system.
+    var colorScheme: ColorScheme? {
+        switch preferences.look {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    func setLook(_ look: Look) {
+        updatePreferences { $0.look = look }
+    }
+
     private func updatePreferences(_ change: (inout Preferences) -> Void) {
         change(&preferences)
         preferences.save()
@@ -570,35 +635,25 @@ final class LibraryModel {
             SettingRow(
                 id: "latency",
                 title: "Latency",
-                value: latencyName(profile.latency),
                 detail: latencyDetail(profile.latency),
-                kind: .choice(
-                    previous: { setProfile { $0.latency = latencies[max(latencyIndex - 1, 0)] } },
-                    next: { setProfile { $0.latency = latencies[min(latencyIndex + 1, latencies.count - 1)] } }
-                )
+                kind: .choice(options: latencies.map(latencyName), index: latencyIndex) { index in
+                    setProfile { $0.latency = latencies[index] }
+                }
             ),
             SettingRow(
                 id: "limit",
                 title: "Frame rate limit",
-                value: profile.frameLimit == 0 ? "No limit" : "\(profile.frameLimit) fps",
                 detail: "Holds the game at a fixed rate. Helps when the frame rate varies a lot.",
-                kind: .choice(
-                    previous: { setProfile { $0.frameLimit = Self.frameLimits[max(limitIndex - 1, 0)] } },
-                    next: { setProfile { $0.frameLimit = Self.frameLimits[min(limitIndex + 1, Self.frameLimits.count - 1)] } }
-                )
-            ),
-            SettingRow(
-                id: "favorite",
-                title: "Favorite",
-                value: isFavorite(game) ? "Yes" : "No",
-                kind: .choice(previous: { self.toggleFavorite() }, next: { self.toggleFavorite() })
+                kind: .choice(options: Self.frameLimits.map { $0 == 0 ? "None" : "\($0)" }, index: limitIndex) { index in
+                    setProfile { $0.frameLimit = Self.frameLimits[index] }
+                }
             ),
         ]
         let isHidden = preferences.hidden.contains(game.id)
         rows.append(
             SettingRow(
                 id: "hide",
-                title: isHidden ? "Show in library again" : "Hide from library",
+                title: isHidden ? "Show in library" : "Hide",
                 detail: isHidden ? nil : "The game will only appear in Hidden.",
                 kind: .action {
                     self.updatePreferences { $0.hidden.formSymmetricDifference([game.id]) }
@@ -623,7 +678,7 @@ final class LibraryModel {
             rows.append(
                 SettingRow(
                     id: "files",
-                    title: "Show game files",
+                    title: "Show files",
                     kind: .action {
                         let url = SteamLibrary().root.appending(path: "steamapps/common/\(folder)")
                         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -636,27 +691,21 @@ final class LibraryModel {
 
     private var appRows: [SettingRow] {
         func toggle(_ keyPath: WritableKeyPath<Preferences, Bool>) -> SettingRow.Kind {
-            let flip: @MainActor () -> Void = { self.updatePreferences { $0[keyPath: keyPath].toggle() } }
-            return .choice(previous: flip, next: flip)
+            .choice(options: ["Off", "On"], index: preferences[keyPath: keyPath] ? 1 : 0) { index in
+                self.updatePreferences { $0[keyPath: keyPath] = index == 1 }
+            }
         }
         return [
             SettingRow(
                 id: "fullscreen",
                 title: "Open in full screen",
-                value: preferences.opensFullScreen ? "Yes" : "No",
                 detail: "Takes effect the next time Bonfire opens.",
                 kind: toggle(\.opensFullScreen)
             ),
-            SettingRow(
-                id: "sounds",
-                title: "Navigation sounds",
-                value: preferences.playsSounds ? "Yes" : "No",
-                kind: toggle(\.playsSounds)
-            ),
+            SettingRow(id: "sounds", title: "Navigation sounds", kind: toggle(\.playsSounds)),
             SettingRow(
                 id: "hud",
                 title: "Performance overlay",
-                value: preferences.showsPerformanceHUD ? "Yes" : "No",
                 detail: "Shows fps and frame time over the game. Takes effect after Steam restarts.",
                 kind: toggle(\.showsPerformanceHUD)
             ),
@@ -668,7 +717,7 @@ final class LibraryModel {
             ),
             SettingRow(
                 id: "sessions",
-                title: "Clear session measurements",
+                title: "Clear measurements",
                 detail: summaries.isEmpty
                     ? "No measurements saved."
                     : summaries.count == 1 ? "1 game with a saved measurement." : "\(summaries.count) games with saved measurements.",

@@ -10,11 +10,11 @@ public struct SteamClient: Sendable {
         self.library = library
     }
 
-    /// Steam shows up in `ps` with a Windows path or, right after we open it, with the macOS one.
+    /// Steam shows up with a Windows path or, right after we open it, with the macOS one.
     private static let steamFragments = [#"\Steam\steam.exe"#, "/Steam/steam.exe"]
 
     public var isRunning: Bool {
-        Self.steamFragments.contains { !Self.processIDs(matching: $0).isEmpty }
+        !Self.processIDs(matching: Self.steamFragments).isEmpty
     }
 
     /// Starts Steam if it is not running yet. Does not wait for sign-in.
@@ -44,10 +44,8 @@ public struct SteamClient: Sendable {
         for _ in 0..<20 where isRunning {
             try? await Task.sleep(for: .seconds(1))
         }
-        for fragment in Self.steamFragments + ["steamwebhelper.exe", "steamservice.exe"] {
-            for pid in Self.processIDs(matching: fragment) {
-                kill(pid, SIGTERM)
-            }
+        for pid in Self.processIDs(matching: Self.steamFragments + ["steamwebhelper.exe", "steamservice.exe"]) {
+            kill(pid, SIGTERM)
         }
     }
 
@@ -63,7 +61,7 @@ public struct SteamClient: Sendable {
 
     private func processIDs(of game: Game) -> [pid_t] {
         guard let folder = game.installFolder else { return [] }
-        return Self.processIDs(matching: #"\steamapps\common\"# + folder + #"\"#)
+        return Self.processIDs(matching: [#"\steamapps\common\"# + folder + #"\"#])
     }
 
     /// With Steam already running, a second `steam.exe` only hands it the argument and exits.
@@ -90,19 +88,43 @@ public struct SteamClient: Sendable {
         try process.run()
     }
 
-    /// Wine processes show up in `ps` with the Windows path of the executable.
-    private static func processIDs(matching fragment: String) -> [pid_t] {
-        let ps = Process()
-        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-axo", "pid=,command="]
-        let pipe = Pipe()
-        ps.standardOutput = pipe
-        guard (try? ps.run()) != nil else { return [] }
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        ps.waitUntilExit()
-        return output.split(separator: "\n").compactMap { line in
-            guard line.localizedCaseInsensitiveContains(fragment) else { return nil }
-            return pid_t(line.trimmingCharacters(in: .whitespaces).prefix { $0.isNumber })
+    /// Wine processes carry the Windows path of the executable as their first argument.
+    private static func processIDs(matching fragments: [String]) -> [pid_t] {
+        let fragments = fragments.map { $0.lowercased() }
+        return RunningProcesses.all().filter { process in
+            let command = process.command.lowercased()
+            return fragments.contains { command.contains($0) }
+        }.map(\.id)
+    }
+}
+
+/// The Windows programs of this user, read from the kernel. Starting `ps` instead takes a hundred times longer, and this
+/// is asked again and again while a game runs.
+enum RunningProcesses {
+    static func all() -> [(id: pid_t, command: String)] {
+        var ids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
+        let count = proc_listallpids(&ids, Int32(ids.count * MemoryLayout<pid_t>.size))
+        var buffer = [UInt8](repeating: 0, count: Int(ARG_MAX))
+        return ids.prefix(Int(max(count, 0))).compactMap { id in
+            command(of: id, buffer: &buffer).map { (id, $0) }
         }
+    }
+
+    /// The arguments joined by spaces, as `ps` shows them; nil for a process of another user or one that runs no `.exe`.
+    private static func command(of id: pid_t, buffer: inout [UInt8]) -> String? {
+        var query = [CTL_KERN, KERN_PROCARGS2, id]
+        var size = buffer.count
+        guard sysctl(&query, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let argumentCount = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        // After the count come the path of the executable, padding, and the arguments, all ended by zeros.
+        let text = buffer[MemoryLayout<Int32>.size..<size]
+        // Most processes are not from Wine; reading their arguments would be the slowest part.
+        let isWindows = text.withUnsafeBytes { bytes in ".exe".withCString { memmem(bytes.baseAddress!, bytes.count, $0, 4) } } != nil
+        guard isWindows else { return nil }
+        let afterPath = text.drop { $0 != 0 }.drop { $0 == 0 }
+        return afterPath.split(separator: 0, maxSplits: Int(max(argumentCount, 1)), omittingEmptySubsequences: false)
+            .prefix(Int(max(argumentCount, 1)))
+            .map { String(decoding: $0, as: UTF8.self) }
+            .joined(separator: " ")
     }
 }

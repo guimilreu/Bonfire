@@ -1,11 +1,19 @@
 import Foundation
 
+/// Where Bonfire keeps everything it writes. BONFIRE_HOME moves it, so that tests never touch the real one.
+public enum Storage {
+    public static var root: URL {
+        ProcessInfo.processInfo.environment["BONFIRE_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? URL.applicationSupportDirectory.appending(path: "Bonfire")
+    }
+}
+
 /// A Wine prefix directory (the "C: drive" of a game).
 public struct Prefix: Sendable {
     public let url: URL
 
     public init(name: String) {
-        url = URL.applicationSupportDirectory.appending(path: "Bonfire/prefixes/\(name)")
+        url = Storage.root.appending(path: "prefixes/\(name)")
     }
 
     public var exists: Bool {

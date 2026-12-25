@@ -4,7 +4,7 @@ import Foundation
 public struct SessionLog: Sendable {
     public let folder: URL
 
-    public static let current = SessionLog(folder: URL.applicationSupportDirectory.appending(path: "Bonfire/sessions"))
+    public static let current = SessionLog(folder: Storage.root.appending(path: "sessions"))
 
     public var frames: URL { folder.appending(path: "frames.csv") }
     public var presents: URL { folder.appending(path: "presents.csv") }

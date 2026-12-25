@@ -1,133 +1,120 @@
 import BonfireKit
 import SwiftUI
 
-/// Side panel with the settings of the focused game or of Bonfire itself.
+/// The settings of the focused game or of Bonfire itself, in the middle of the dark panel.
 struct SettingsPanel: View {
-    @Bindable var model: LibraryModel
+    let model: LibraryModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(model.panel == .game ? "Game settings" : "Settings")
-                    .font(.system(size: 30, weight: .semibold))
-                Spacer()
-                Button(action: model.closePanel) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(width: 32, height: 32)
-                        .background(.white.opacity(0.14), in: .circle)
-                }
-                .buttonStyle(PressableStyle())
-                .help("Close")
-                .accessibilityLabel("Close settings")
-            }
-            Text(model.panel == .game ? (model.selected?.name ?? "") : "Bonfire")
-                .font(.system(size: 17))
-                .foregroundStyle(.white.opacity(0.62))
-                .padding(.top, 4)
-
-            VStack(spacing: 6) {
-                ForEach(Array(model.panelRows.enumerated()), id: \.element.id) { index, row in
-                    RowView(row: row, isFocused: index == model.panelRow) {
+        let rows = Array(model.panelRows.enumerated())
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.panel == .game ? model.selected?.name ?? "" : "Settings")
+                .font(.wide(30, .heavy))
+                .lineLimit(2)
+                .minimumScaleFactor(0.6)
+                .padding(.bottom, 14)
+            ForEach(rows.filter { $0.element.isChoice }, id: \.element.id) { index, row in
+                if case .choice(let options, let selected, let select) = row.kind {
+                    Choice(title: row.title, options: options, index: selected, isFocused: isFocused(index)) { option in
                         model.focusPanelRow(index)
+                        select(option)
+                    }
+                    .onHover { if $0 { model.focusPanelRow(index) } }
+                }
+            }
+            HStack(spacing: 8) {
+                ForEach(rows.filter { !$0.element.isChoice }, id: \.element.id) { index, row in
+                    if case .action(let action) = row.kind {
+                        Button(row.title, action: action)
+                            .buttonStyle(Pill(tone: .ghost, isFocused: isFocused(index)))
+                            .onHover { if $0 { model.focusPanelRow(index) } }
                     }
                 }
             }
-            .padding(.top, 30)
-            // The rows reach the edge of the panel; their text is what lines up with the title.
-            .padding(.horizontal, -16)
-
-            Spacer(minLength: 20)
-
-            Text(footnote)
-                .font(.system(size: 14))
-                .foregroundStyle(.white.opacity(0.62))
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 10)
+            Text(caption)
+                .font(.system(size: 14, weight: .medium))
+                .lineSpacing(2)
+                .foregroundStyle(.white.opacity(0.7))
+                .frame(height: 42, alignment: .topLeading)
+                .padding(.top, 10)
         }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 44)
-        .padding(.vertical, 56)
-        .frame(width: 520)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(.black.opacity(0.55))
-        .background(.ultraThinMaterial)
-        .environment(\.colorScheme, .dark)
-        .animation(.easeOut(duration: 0.12), value: model.panelRow)
+        .frame(width: 580, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            Button(action: model.closePanel) { Image(systemName: "xmark") }
+                .buttonStyle(Pill(tone: .ghost, isRound: true))
+                .padding(26)
+                .help("Close")
+                .accessibilityLabel("Close settings")
+        }
     }
 
-    private var footnote: String {
-        guard model.panel == .game, let game = model.selected else {
-            return "Esc closes the settings."
+    private func isFocused(_ index: Int) -> Bool {
+        index == model.panelRow && !model.usesPointer
+    }
+
+    /// Explains the row in focus: one text at a time instead of one under each row.
+    private var caption: String {
+        if model.panel == .game, model.selected?.executables.isEmpty == true {
+            return "Steam does not say which executable this game uses, so these settings cannot be applied to it alone."
         }
-        if game.executables.isEmpty {
-            return "Steam does not say which executable this game uses, so latency and frame rate limit cannot be applied to it alone."
-        }
-        return "Latency and frame rate limit take effect the next time the game opens."
+        let rows = model.panelRows
+        return rows.indices.contains(model.panelRow) ? rows[model.panelRow].detail ?? "" : ""
     }
 }
 
-private struct RowView: View {
-    let row: SettingRow
+extension SettingRow {
+    var isChoice: Bool {
+        if case .choice = kind { true } else { false }
+    }
+}
+
+/// Options side by side. The mark slides from one to the other.
+private struct Choice: View {
+    let title: String
+    let options: [String]
+    let index: Int
     let isFocused: Bool
-    let onFocus: () -> Void
+    let select: (Int) -> Void
+
+    @Namespace private var mark
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.title)
-                    .font(.system(size: 18, weight: .medium))
-                    .lineLimit(1)
-                    .fixedSize()
-                if let detail = row.detail {
-                    Text(detail)
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(0.62))
-                        .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 14) {
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 170, alignment: .leading)
+            HStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.offset) { option, name in
+                    let isOn = option == index
+                    Button {
+                        select(option)
+                    } label: {
+                        Text(name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 34)
+                            .foregroundStyle(isOn ? Palette.onHot : .white)
+                            .background {
+                                if isOn { Capsule(style: .circular).fill(.white).matchedGeometryEffect(id: "mark", in: mark) }
+                            }
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isOn ? .isSelected : [])
                 }
             }
-            Spacer(minLength: 12)
-            if case .choice(let previous, let next) = row.kind {
-                HStack(spacing: 10) {
-                    stepper("chevron.left", "Previous") {
-                        onFocus()
-                        previous()
-                    }
-                    Text(row.value ?? "")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(minWidth: 96)
-                    stepper("chevron.right", "Next") {
-                        onFocus()
-                        next()
-                    }
-                }
-            }
+            .padding(3)
+            .background(.white.opacity(0.1), in: .capsule(style: .circular))
+            .focusRing(isFocused, color: Palette.hot)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(isFocused ? 0.14 : 0), in: .rect(cornerRadius: 14))
+        .frame(height: 48)
         .contentShape(.rect)
-        .onTapGesture {
-            onFocus()
-            if case .action(let action) = row.kind {
-                action()
-            }
-        }
-        .onHover { hovering in
-            if hovering {
-                onFocus()
-            }
-        }
-    }
-
-    private func stepper(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 30, height: 30)
-                .background(.white.opacity(0.14), in: .circle)
-        }
-        .buttonStyle(PressableStyle())
-        .accessibilityLabel(label)
+        .animation(.liquid, value: index)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
     }
 }

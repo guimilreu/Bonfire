@@ -19,5 +19,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: for script in app/*.sh runtime/scripts/*.sh lab/*/*.sh; do bash -n "$script" || exit 1; done
-      - run: swift build
+      - run: swift test
       - run: app/bundle.sh

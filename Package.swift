@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -13,5 +13,6 @@ let package = Package(
         .target(name: "BonfireKit", path: "kit/Sources/BonfireKit"),
         .executableTarget(name: "bonfire", dependencies: ["BonfireKit"], path: "cli/Sources/bonfire"),
         .executableTarget(name: "BonfireApp", dependencies: ["BonfireKit"], path: "app/Sources/BonfireApp"),
+        .testTarget(name: "BonfireTests", dependencies: ["BonfireKit", "BonfireApp"], path: "tests"),
     ]
 )
