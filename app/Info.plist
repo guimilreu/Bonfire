@@ -9,7 +9,7 @@
     <key>CFBundleDisplayName</key>
     <string>Bonfire</string>
     <key>CFBundleIdentifier</key>
-    <string>local.bonfire.launcher</string>
+    <string>io.github.guimilreu.Bonfire</string>
     <key>CFBundleExecutable</key>
     <string>Bonfire</string>
     <key>CFBundleIconFile</key>
@@ -17,13 +17,21 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1</string>
+    <string>0.0.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>A game you added is on your desktop.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>A game you added is in your Documents folder, or keeps its saves there.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>A game you added is in your Downloads folder.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>A game you added is on an external disk.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>GCSupportsControllerUserInteraction</key>
