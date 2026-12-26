@@ -2,7 +2,11 @@ import Foundation
 
 /// Where Bonfire keeps everything it writes. BONFIRE_HOME moves it, so that tests never touch the real one.
 public enum Storage {
+    /// For one test: the variable would move the files of the others that run at the same time.
+    @TaskLocal static var home: URL?
+
     public static var root: URL {
+        if let home { return home }
         if let home = ProcessInfo.processInfo.environment["BONFIRE_HOME"] { return URL(fileURLWithPath: home) }
         #if DEBUG
             // A test that forgets the variable would write over the library of whoever runs it.

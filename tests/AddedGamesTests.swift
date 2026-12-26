@@ -189,20 +189,20 @@ struct AddedGamesTests {
         let precious = folder.appending(path: "precious.png")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try Data().write(to: precious)
-        setenv("BONFIRE_HOME", home.path, 1)
-        defer { setenv("BONFIRE_HOME", Demo.folder.path, 1) }
-        let file = home.appending(path: "games.json")
-        // Written by hand, or by a version with other fields: only the id and the executable are needed.
-        try Data(#"{"games":[{"id":-3,"executable":"/x/Ferry.exe","image":"../../precious.png","new":1},{"id":7,"executable":"/y.exe"}]}"#.utf8)
-            .write(to: file)
-        #expect(AddedLibrary.games().map(\.name) == ["Ferry"])
-        #expect(AddedLibrary.games().first?.isMissing == true)
-        try AddedLibrary.remove(-3)
-        #expect(FileManager.default.fileExists(atPath: precious.path))
-        // A file that cannot be read is left as it is.
-        try Data("not json".utf8).write(to: file)
-        #expect(throws: (any Error).self) { try AddedLibrary.add(.init(executable: precious)) }
-        #expect(try String(contentsOf: file, encoding: .utf8) == "not json")
+        try Storage.$home.withValue(home) {
+            let file = home.appending(path: "games.json")
+            // Written by hand, or by a version with other fields: only the id and the executable are needed.
+            try Data(#"{"games":[{"id":-3,"executable":"/x/Ferry.exe","image":"../../precious.png","new":1},{"id":7,"executable":"/y.exe"}]}"#.utf8)
+                .write(to: file)
+            #expect(AddedLibrary.games().map(\.name) == ["Ferry"])
+            #expect(AddedLibrary.games().first?.isMissing == true)
+            try AddedLibrary.remove(-3)
+            #expect(FileManager.default.fileExists(atPath: precious.path))
+            // A file that cannot be read is left as it is.
+            try Data("not json".utf8).write(to: file)
+            #expect(throws: (any Error).self) { try AddedLibrary.add(.init(executable: precious)) }
+            #expect(try String(contentsOf: file, encoding: .utf8) == "not json")
+        }
     }
 
     @Test func splitsArgumentsLikeTheyAreTyped() {
