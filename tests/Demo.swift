@@ -38,13 +38,18 @@ enum Demo {
     /// An hour and a half at 120 fps with heavier stretches, and hitches where new places come up.
     static func report(_ causes: [HitchCause] = [.pipelineCompilation, .shaderTranslation, .pipelineCompilation, .loading, .game]) -> SessionReport {
         let seconds = 5_400
-        let rate = (0..<seconds).map { second in
+        // In small steps, with their types written: the machine of the CI gives up on longer expressions.
+        let rate = (0..<seconds).map { (second: Int) -> Int in
             let time = Double(second)
-            let heavy = max(0, sin(time / 410) * sin(time / 97 + 1)) * 46
-            return Int(118 - heavy - Double(second * 7919 % 5))
+            let wave: Double = sin(time / 410) * sin(time / 97 + 1)
+            let heavy: Double = max(0, wave) * 46
+            let noise = Double(second * 7919 % 5)
+            return Int(118 - heavy - noise)
         }
-        let hitches = (0..<14).map { index in
-            Hitch(time: Double(index * index * 26 + 40), duration: 60 + Double(index * 37 % 90), cause: causes[index % causes.count])
+        let hitches = (0..<14).map { (index: Int) -> Hitch in
+            let time: Int = index * index * 26 + 40
+            let duration: Int = 60 + index * 37 % 90
+            return Hitch(time: Double(time), duration: Double(duration), cause: causes[index % causes.count])
         }
         return SessionReport(hitches: hitches, framesPerSecond: rate)
     }
