@@ -16,9 +16,11 @@ if [ ! -d "$BUILD_DIR/dxmt64" ]; then
     --buildtype release \
     -Dnative_llvm_path="$TOOLCHAINS_DIR/llvm" \
     -Denable_d3d12=true \
+    -Denable_nvapi=true \
+    -Denable_nvngx=true \
     -Dwine_build_path="$BUILD_DIR/wine"
 fi
-meson compile -C "$BUILD_DIR/dxmt64"
+meson compile -C "$BUILD_DIR/dxmt64" -j "$JOBS"
 meson install -C "$BUILD_DIR/dxmt64"
 
 # The 32-bit build only produces PE DLLs; it uses the 64-bit unixlib above.
@@ -31,5 +33,5 @@ if [ ! -d "$BUILD_DIR/dxmt32" ]; then
     -Denable_d3d12=true \
     -Dwine_build_path="$BUILD_DIR/wine"
 fi
-meson compile -C "$BUILD_DIR/dxmt32"
+meson compile -C "$BUILD_DIR/dxmt32" -j "$JOBS"
 meson install -C "$BUILD_DIR/dxmt32"

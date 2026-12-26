@@ -1,0 +1,81 @@
+diff -ruN a/dlls/winemac.drv/cocoa_main.m b/dlls/winemac.drv/cocoa_main.m
+--- a/dlls/winemac.drv/cocoa_main.m	2026-12-25 14:45:57
++++ b/dlls/winemac.drv/cocoa_main.m	2026-12-25 14:45:57
+@@ -102,6 +102,31 @@
+ 
+ 
+ /***********************************************************************
++ *              macdrv_set_metal_cache_path
++ *
++ * Gives each program its own folder for the shaders that Metal compiled.
++ * Metal reads the path only once, when the first window makes AppKit use
++ * Metal, and that is before a game loads Direct3D. Without this all
++ * programs share one folder, and lose entries when several run at a time.
++ * DXMT computes the same path (InitializeMetalCachePath in dxgi.cpp).
++ */
++void macdrv_set_metal_cache_path(const char *exe_name)
++{
++@autoreleasepool
++{
++    extern void MTLSetShaderCachePath(NSString *path);
++    char base[PATH_MAX];
++    NSString *path;
++
++    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base))) return;
++    path = [NSString stringWithFormat:@"%s/dxmt/%s/com.apple.metal", base, exe_name].stringByStandardizingPath;
++    if ([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil])
++        MTLSetShaderCachePath(path);
++}
++}
++
++
++/***********************************************************************
+  *              macdrv_start_cocoa_app
+  *
+  * Tells the main thread to transform itself into a Cocoa application.
+diff -ruN a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+--- a/dlls/winemac.drv/macdrv_cocoa.h	2026-12-25 14:45:57
++++ b/dlls/winemac.drv/macdrv_cocoa.h	2026-12-25 14:45:57
+@@ -200,6 +200,7 @@
+ }
+ 
+ extern int macdrv_start_cocoa_app(unsigned long long tickcount);
++extern void macdrv_set_metal_cache_path(const char *exe_name);
+ extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
+ extern void macdrv_beep(void);
+ extern void macdrv_set_application_icon(CFArrayRef images);
+diff -ruN a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c	2026-12-25 14:45:57
++++ b/dlls/winemac.drv/macdrv_main.c	2026-12-25 14:45:57
+@@ -421,6 +421,23 @@
+ 
+ 
+ /***********************************************************************
++ *              init_metal_cache_path
++ */
++static void init_metal_cache_path(void)
++{
++    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
++    const WCHAR *name = image->Buffer, *p;
++    char exe_name[MAX_PATH * 3];
++    DWORD len;
++
++    if ((p = wcsrchr(name, '\\'))) name = p + 1;
++    if (RtlUnicodeToUTF8N(exe_name, sizeof(exe_name) - 1, &len, name, wcslen(name) * sizeof(WCHAR)) || !len) return;
++    exe_name[len] = 0;
++    macdrv_set_metal_cache_path(exe_name);
++}
++
++
++/***********************************************************************
+  *              macdrv_init
+  */
+ static NTSTATUS macdrv_init(void *arg)
+@@ -441,6 +458,7 @@
+     load_strings(params->strings);
+ 
+     macdrv_err_on = ERR_ON(macdrv);
++    init_metal_cache_path();
+     if (macdrv_start_cocoa_app(NtGetTickCount()))
+     {
+         ERR("Failed to start Cocoa app main loop\n");

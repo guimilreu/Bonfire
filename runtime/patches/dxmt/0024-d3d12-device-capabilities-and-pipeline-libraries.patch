@@ -1,0 +1,783 @@
+d3d12: answers of the device, newer creation calls, pipeline libraries
+
+CheckFeatureSupport answers every query up to OPTIONS18 with what works. The feature level stays 11_1, because 12_0
+needs tiled resources; `d3d12.maxFeatureLevel` = 120 or 121 claims more for a game that asks without using them.
+
+Local to Bonfire and written with an AI model. The upstream project does not accept such work (AGENTS.md), so do not
+send it there.
+
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index 7b786832c91461ad20ec670bf38eecd07fcb381a..1cdcf1aaa7413f010918350bf0294015dce53068 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -36,6 +36,11 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
+ 
+   if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0)
+     return E_INVALIDARG;
++  // Nothing makes up for the mesh shaders and the ray tracing that 12_2 stands for.
++  if (MinimumFeatureLevel > D3D_FEATURE_LEVEL_12_1)
++    return DXGI_ERROR_UNSUPPORTED;
++  if (MinimumFeatureLevel > D3D_FEATURE_LEVEL_11_1)
++    WARN("D3D12CreateDevice: a device of level 12_0 or above has neither tiled resources nor conservative rasterization");
+ 
+   HRESULT hr;
+ 
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index 388392e67aacd99767b90d95a577d52bacfc0df2..c44276aede086b73e6dcbeaff2825b015c6d861c 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -241,8 +241,7 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
+-    IMPLEMENT_ME
+-    return S_OK;
++    return E_INVALIDARG;
+   };
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+@@ -254,7 +253,10 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    if (TotalTileCount)
++      *TotalTileCount = 0;
++    if (SubresourceTilingCount)
++      *SubresourceTilingCount = 0;
+   };
+ };
+ 
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 2a2a96bbb8c0329aaebaa3c655c385f2a0af9104..997edfd1545217ff28f2f2aad75786372ae1434c 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "config/config.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_device_child.hpp"
+ #include "Metal.hpp"
+@@ -113,7 +114,8 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
+         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
+-        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
++        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
++        riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -252,7 +254,13 @@ public:
+       D3D_FEATURE_LEVEL max_level = {};
+       for (unsigned i = 0; i < out->NumFeatureLevels; i++)
+         max_level = std::max(out->pFeatureLevelsRequested[i], max_level);
+-      out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_11_1);
++      // 12_0 needs tiled resources. Many games ask for it and never use them, so it can be claimed for those.
++      auto claimed = Config::getInstance().getOption<int>("d3d12.maxFeatureLevel", 111);
++      out->MaxSupportedFeatureLevel = std::min(
++          max_level, claimed >= 121   ? D3D_FEATURE_LEVEL_12_1
++                     : claimed == 120 ? D3D_FEATURE_LEVEL_12_0
++                                      : D3D_FEATURE_LEVEL_11_1
++      );
+       return S_OK;
+     }
+     case D3D12_FEATURE_FORMAT_INFO:  {
+@@ -283,9 +291,9 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+-      if (out->HighestShaderModel > D3D_SHADER_MODEL_6_0)
++      if (out->HighestShaderModel < D3D_SHADER_MODEL_5_1)
+         return E_INVALIDARG;
+-      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
++      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_6, out->HighestShaderModel);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS: {
+@@ -296,13 +304,13 @@ public:
+       out->OutputMergerLogicOp = FALSE;
+       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
+       out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+-      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
++      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+       out->PSSpecifiedStencilRefSupported = TRUE;
+       out->TypedUAVLoadAdditionalFormats = TRUE;
+       out->ROVsSupported = TRUE;
+       out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+       out->MaxGPUVirtualAddressBitsPerResource = 48;
+-      out->StandardSwizzle64KBSupported = TRUE;
++      out->StandardSwizzle64KBSupported = FALSE;
+       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+       out->CrossAdapterRowMajorTextureSupported = FALSE;
+       out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
+@@ -341,10 +349,10 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
+-      out->WaveOps = 0;
+-      out->WaveLaneCountMin = 0;
+-      out->WaveLaneCountMax = 0;
+-      out->TotalLaneCount = 0;
++      out->WaveOps = TRUE;
++      out->WaveLaneCountMin = 32;
++      out->WaveLaneCountMax = 32;
++      out->TotalLaneCount = 1024; // Metal does not tell the number of cores, so this is a guess
+       // If CheckFeatureSupport succeeds this value will always be true.
+       out->ExpandedComputeResourceStates = TRUE;
+       out->Int64ShaderOps = TRUE;
+@@ -382,9 +390,117 @@ public:
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_CACHE *>(pFeatureData);
+       out->SupportFlags =
++          D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO | D3D12_SHADER_CACHE_SUPPORT_LIBRARY |
+           D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_INPROC_CACHE | D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_DISK_CACHE;
+       return S_OK;
+     }
++    case D3D12_FEATURE_D3D12_OPTIONS6: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6 *>(pFeatureData);
++      *out = {}; // no variable rate shading
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS8: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS8))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS8 *>(pFeatureData);
++      out->UnalignedBlockTexturesSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS9: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
++      // Metal has 64-bit atomics for device memory alone.
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS10: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS10 *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS11: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData);
++      // Those that return the old value do not exist in Metal.
++      out->AtomicInt64OnDescriptorHeapResourceSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS13: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS13))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS13 *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS14: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS15: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS15 *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS17: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS17 *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS18: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS18 *>(pFeatureData);
++      out->RenderPassesValid = TRUE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_EXISTING_HEAPS: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_EXISTING_HEAPS))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_EXISTING_HEAPS *>(pFeatureData);
++      out->Supported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_CROSS_NODE: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_CROSS_NODE))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_CROSS_NODE *>(pFeatureData);
++      *out = {};
++      return S_OK;
++    }
++    case D3D12_FEATURE_SERIALIZATION: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_SERIALIZATION))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SERIALIZATION *>(pFeatureData);
++      out->HeapSerializationTier = D3D12_HEAP_SERIALIZATION_TIER_0;
++      return S_OK;
++    }
++    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT *>(pFeatureData);
++      out->Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *>(pFeatureData);
++      out->PriorityForTypeIsSupported = out->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
++      return S_OK;
++    }
+     case D3D12_FEATURE_FORMAT_SUPPORT: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
+         return E_INVALIDARG;
+@@ -396,18 +512,80 @@ public:
+         return S_OK;
+       }
+ 
+-      // TODO(d3d12): report correct support
+-      out->Support1 = (D3D12_FORMAT_SUPPORT1)0xffffffff;
+-      out->Support2 = (D3D12_FORMAT_SUPPORT2)0xffffffff;
+-      return S_OK;
++      return GetFormatSupport(*out);
+     }
+     default:
+       break;
+     }
+-    ERR("CheckFeatureSupport: unhandled feature ", Feature);
+-    return E_NOTIMPL;
++    WARN("CheckFeatureSupport: unknown feature ", Feature);
++    return E_INVALIDARG;
+   };
+ 
++  HRESULT
++  GetFormatSupport(D3D12_FEATURE_DATA_FORMAT_SUPPORT &out) {
++    out.Support1 = D3D12_FORMAT_SUPPORT1_NONE;
++    out.Support2 = D3D12_FORMAT_SUPPORT2_NONE;
++
++    MTL_DXGI_FORMAT_DESC format;
++    if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), out.Format, format)))
++      return E_FAIL;
++
++    auto capability = GetMTLPixelFormatCapability(format.PixelFormat);
++    auto has = [&](FormatCapability bit) { return any_bit_set(capability & bit); };
++    bool planar = format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER);
++    bool block = format.Flag & MTL_DXGI_FORMAT_BC;
++
++    if (format.PixelFormat) {
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
++                      D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_GATHER |
++                      D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT;
++      if (has(FormatCapability::Filter) || block)
++        out.Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
++      if (!has(FormatCapability::DepthStencil))
++        out.Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE3D;
++      if (!planar && !block && !has(FormatCapability::DepthStencil))
++        out.Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D;
++      if (has(FormatCapability::TextureBufferRead) || has(FormatCapability::TextureBufferReadWrite))
++        out.Support1 |= D3D12_FORMAT_SUPPORT1_BUFFER;
++      if (format.Flag & MTL_DXGI_FORMAT_BACKBUFFER)
++        out.Support1 |= D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_BACK_BUFFER_CAST;
++    }
++    if (format.AttributeFormat)
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
++    if (out.Format == DXGI_FORMAT_R32_UINT || out.Format == DXGI_FORMAT_R16_UINT)
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
++    if (has(FormatCapability::Color))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
++    if (has(FormatCapability::Blend))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
++    if (has(FormatCapability::DepthStencil))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON |
++                      D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON;
++    // Read through a colour format, as every engine does with its shadow maps.
++    if (out.Format == DXGI_FORMAT_R32_FLOAT || out.Format == DXGI_FORMAT_R16_UNORM ||
++        out.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || out.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON |
++                      D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON;
++    if (has(FormatCapability::Resolve))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
++    if (has(FormatCapability::MSAA))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
++
++    bool read_write = has(FormatCapability::TextureBufferReadWrite);
++    if (has(FormatCapability::Write))
++      out.Support1 |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
++    if (has(FormatCapability::Write) || has(FormatCapability::TextureBufferWrite) || read_write)
++      out.Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
++    if (read_write)
++      out.Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
++    if (out.Format == DXGI_FORMAT_R32_UINT || out.Format == DXGI_FORMAT_R32_SINT)
++      out.Support2 |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
++    return S_OK;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap) {
+     return dxmt::CreateDescriptorHeap(this, pDesc, riid, ppDescriptorHeap);
+@@ -711,7 +889,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Evict(UINT ObjectCount, ID3D12Pageable *const *objects) {
+-    return E_NOTIMPL;
++    // A hint. Everything stays resident, and macOS pages on its own under memory pressure.
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -768,7 +947,7 @@ public:
+           PlaneFormats[0] = pDesc->Format;
+           PlaneBytesPerTexel[0] = FormatDesc.BytesPerTexel;
+           if (PlaneBytesPerTexel[0] == 0)
+-            IMPLEMENT_ME
++            break;
+         }
+       }
+ 
+@@ -841,7 +1020,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetStablePowerState(WINBOOL Enable) {
+-    return E_NOTIMPL;
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -857,7 +1036,11 @@ public:
+       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
+       D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    // No tiled resource can be created.
++    if (TotalTileCount)
++      *TotalTileCount = 0;
++    if (SubresourceTilingCount)
++      *SubresourceTilingCount = 0;
+   };
+ 
+   LUID *STDMETHODCALLTYPE
+@@ -868,7 +1051,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) {
+-    return E_NOTIMPL;
++    return dxmt::CreatePipelineLibrary(this, blob, blob_size, iid, lib);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -876,12 +1059,48 @@ public:
+       ID3D12Fence *const *pFences, const UINT64 *pValues, UINT FenceCount, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
+       HANDLE hEvent
+   ) {
+-    return E_NOTIMPL;
++    if (!FenceCount || FenceCount > MAXIMUM_WAIT_OBJECTS || !pFences || !pValues)
++      return E_INVALIDARG;
++    struct FenceWait {
++      std::vector<Com<ID3D12Fence>> fences;
++      std::vector<HANDLE> events;
++      ~FenceWait() {
++        for (auto event : events)
++          CloseHandle(event);
++      }
++    };
++    auto wait = std::make_shared<FenceWait>();
++    for (UINT i = 0; i < FenceCount; i++) {
++      wait->fences.push_back(pFences[i]);
++      wait->events.push_back(CreateEventA(nullptr, TRUE, FALSE, nullptr));
++      if (HRESULT hr = pFences[i]->SetEventOnCompletion(pValues[i], wait->events[i]); FAILED(hr))
++        return hr;
++    }
++    bool all = !(Flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY);
++    auto wait_for = [wait](bool all) {
++      WaitForMultipleObjects(wait->events.size(), wait->events.data(), all, INFINITE);
++    };
++    if (!hEvent) {
++      wait_for(all);
++      if (all)
++        return S_OK;
++    }
++    if (hEvent || !all) {
++      dxmt::thread([=]() {
++        if (hEvent) {
++          wait_for(all);
++          SetEvent(hEvent);
++        }
++        // The remaining fences still hold the events.
++        wait_for(true);
++      }).detach();
++    }
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetResidencyPriority(UINT ObjectCount, ID3D12Pageable *const *pObjects, const D3D12_RESIDENCY_PRIORITY *pPriorities) {
+-    return E_NOTIMPL;
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1121,14 +1340,14 @@ public:
+       D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects, ID3D12Pageable *const *ppObjects, ID3D12Fence *pFence,
+       UINT64 FenceValue
+   ) {
+-    return E_NOTIMPL;
++    return pFence ? pFence->Signal(FenceValue) : E_INVALIDARG;
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateCommandList1(
+       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid, void **ppCommandList
+   ) {
+-    return E_NOTIMPL;
++    return CreateClosedCommandList(this, Type, riid, ppCommandList);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1142,12 +1361,16 @@ public:
+       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
+       ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
+   ) {
+-    return E_NOTIMPL;
++    if (pSession)
++      return E_INVALIDARG;
++    return CreateCommittedResource(pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppHeap) {
+-    return E_NOTIMPL;
++    if (pSession)
++      return E_INVALIDARG;
++    return CreateHeap(pDesc, riid, ppHeap);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1265,6 +1488,83 @@ public:
+     return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED;
+   }
+ 
++  HRESULT STDMETHODCALLTYPE
++  SetBackgroundProcessingMode(
++      D3D12_BACKGROUND_PROCESSING_MODE Mode, D3D12_MEASUREMENTS_ACTION Action, HANDLE hEvent,
++      WINBOOL *pbFurtherMeasurementsDesired
++  ) {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  AddToStateObject(
++      const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObject, REFIID riid, void **ppNewStateObject
++  ) {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateProtectedResourceSession1(const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *pDesc, REFIID riid, void **ppSession) {
++    return E_NOTIMPL;
++  }
++
++  // The newer description only adds the mip region of sampler feedback, which does not exist here.
++  static D3D12_RESOURCE_DESC
++  WithoutSamplerFeedback(const D3D12_RESOURCE_DESC1 &Desc) {
++    return {Desc.Dimension,        Desc.Alignment, Desc.Width,      Desc.Height, Desc.DepthOrArraySize,
++            Desc.MipLevels,        Desc.Format,    Desc.SampleDesc, Desc.Layout, Desc.Flags};
++  }
++
++  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
++  GetResourceAllocationInfo2(
++      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescCount,
++      const D3D12_RESOURCE_DESC1 *pDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
++  ) {
++    std::vector<D3D12_RESOURCE_DESC> descs;
++    for (UINT i = 0; i < ResourceDescCount; i++)
++      descs.push_back(WithoutSamplerFeedback(pDescs[i]));
++    return GetResourceAllocationInfo1(__ret, VisibleMask, ResourceDescCount, descs.data(), pAllocationInfos);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateCommittedResource2(
++      const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
++      D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
++      ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
++  ) {
++    if (!pDesc)
++      return E_INVALIDARG;
++    auto desc = WithoutSamplerFeedback(*pDesc);
++    return CreateCommittedResource1(
++        pHeapProps, HeapFlags, &desc, InitialState, OptimizedClearValue, pSession, riid, ppResource
++    );
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreatePlacedResource1(
++      ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialState,
++      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++  ) {
++    if (!pDesc)
++      return E_INVALIDARG;
++    auto desc = WithoutSamplerFeedback(*pDesc);
++    return CreatePlacedResource(pHeap, Offset, &desc, InitialState, OptimizedClearValue, riid, ppResource);
++  }
++
++  void STDMETHODCALLTYPE
++  CreateSamplerFeedbackUnorderedAccessView(ID3D12Resource *, ID3D12Resource *, D3D12_CPU_DESCRIPTOR_HANDLE) {}
++
++  void STDMETHODCALLTYPE
++  GetCopyableFootprints1(
++      const D3D12_RESOURCE_DESC1 *pDesc, UINT FirstSubresource, UINT SubresourceCount, UINT64 BaseOffset,
++      D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows, UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes
++  ) {
++    auto desc = WithoutSamplerFeedback(*pDesc);
++    GetCopyableFootprints(
++        &desc, FirstSubresource, SubresourceCount, BaseOffset, pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes
++    );
++  }
++
+   WMT::ResidencySet
+   GetGlobalResidencySet() {
+     return residency_set_;
+diff --git a/src/d3d12/d3d12_pipeline_library.cpp b/src/d3d12/d3d12_pipeline_library.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f32cec08eeb20b9ac5aa6750e5a65603ee8855e
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_library.cpp
+@@ -0,0 +1,175 @@
++/*
++ * Copyright 2026 The Bonfire contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "com/com_pointer.hpp"
++#include "d3d12_device_child.hpp"
++#include "airconv_public.h"
++#include "log/log.hpp"
++#include "sha1/sha1_util.hpp"
++#include "../d3d10/d3d10_blob.hpp"
++#include <set>
++#include <string>
++
++namespace dxmt {
++
++struct CacheHeader {
++  char magic[8] = {'D', 'X', 'M', 'T', 'P', 'S', 'O', 0};
++  uint32_t version = AIRCONV_VERSION;
++  uint32_t name_count = 0;
++  Sha1Digest digest = {};
++};
++
++HRESULT
++GetCachedPipelineBlob(ID3DBlob **ppBlob) {
++  if (!ppBlob)
++    return E_POINTER;
++  if (HRESULT hr = CreateBlobFromMalloc(sizeof(CacheHeader), ppBlob); FAILED(hr))
++    return hr;
++  CacheHeader header;
++  memcpy((*ppBlob)->GetBufferPointer(), &header, sizeof(header));
++  return S_OK;
++}
++
++/**
++Keeps the names of the pipelines. A game asks for one by its name together with its full description, from which it is
++created again: the slow part, the conversion of the shaders, comes from the shader cache.
++*/
++class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary1> {
++  dxmt::mutex mutex_;
++  std::set<std::wstring> names_;
++
++  bool
++  Contains(const WCHAR *pName) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    return pName && names_.contains(pName);
++  }
++
++public:
++  MTLD3D12PipelineLibrary(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<ID3D12PipelineLibrary1>(pDevice) {}
++
++  HRESULT
++  Initialize(const void *pBlob, SIZE_T BlobSize) {
++    if (!BlobSize)
++      return S_OK;
++    CacheHeader header, expected;
++    if (!pBlob || BlobSize < sizeof(header))
++      return E_INVALIDARG;
++    memcpy(&header, pBlob, sizeof(header));
++    if (memcmp(header.magic, expected.magic, sizeof(header.magic)))
++      return E_INVALIDARG;
++    if (header.version != expected.version)
++      return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
++    auto names = reinterpret_cast<const char *>(pBlob) + sizeof(header);
++    auto size = BlobSize - sizeof(header);
++    if (size % sizeof(WCHAR) || !(Sha1HashState::compute(names, size) == header.digest))
++      return E_INVALIDARG;
++    std::wstring all(size / sizeof(WCHAR), 0);
++    memcpy(all.data(), names, size);
++    for (size_t start = 0, end; (end = all.find(L'\0', start)) != std::wstring::npos; start = end + 1)
++      names_.insert(all.substr(start, end - start));
++    return names_.size() == header.name_count ? S_OK : E_INVALIDARG;
++  }
++
++  HRESULT
++  STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++
++    *ppvObject = nullptr;
++
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
++        riid == __uuidof(ID3D12PipelineLibrary) || riid == __uuidof(ID3D12PipelineLibrary1)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++
++    if (logQueryInterfaceError(__uuidof(ID3D12PipelineLibrary), riid)) {
++      WARN("D3D12PipelineLibrary: Unknown interface query ", str::format(riid));
++    }
++
++    return E_NOINTERFACE;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  StorePipeline(const WCHAR *pName, ID3D12PipelineState *pPipeline) {
++    if (!pName || !pPipeline)
++      return E_INVALIDARG;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    return names_.insert(pName).second ? S_OK : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadGraphicsPipeline(
++      const WCHAR *pName, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
++  ) {
++    return Contains(pName) ? device_->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadComputePipeline(
++      const WCHAR *pName, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
++  ) {
++    return Contains(pName) ? device_->CreateComputePipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadPipeline(
++      const WCHAR *pName, const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid, void **ppPipelineState
++  ) {
++    return Contains(pName) ? device_->CreatePipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  SIZE_T STDMETHODCALLTYPE
++  GetSerializedSize() {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    SIZE_T size = sizeof(CacheHeader);
++    for (auto &name : names_)
++      size += (name.size() + 1) * sizeof(WCHAR);
++    return size;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  Serialize(void *pData, SIZE_T DataSize) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    std::wstring all;
++    for (auto &name : names_)
++      all.append(name).push_back(L'\0');
++    auto size = all.size() * sizeof(WCHAR);
++    if (!pData || DataSize < sizeof(CacheHeader) + size)
++      return E_INVALIDARG;
++    CacheHeader header;
++    header.name_count = names_.size();
++    header.digest = Sha1HashState::compute(all.data(), size);
++    memcpy(pData, &header, sizeof(header));
++    memcpy(reinterpret_cast<char *>(pData) + sizeof(header), all.data(), size);
++    return S_OK;
++  }
++};
++
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *pBlob, SIZE_T BlobSize, REFIID riid, void **ppLibrary) {
++  auto library = Com(new MTLD3D12PipelineLibrary(pDevice));
++  if (HRESULT hr = library->Initialize(pBlob, BlobSize); FAILED(hr))
++    return hr;
++  if (!ppLibrary)
++    return S_FALSE;
++  return library->QueryInterface(riid, ppLibrary);
++}
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5d29ca12a09d8f0744ad0f079494160882458c42..a056b021399c020bac39623d442ba66e390b857d 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -668,7 +668,7 @@ public:
+     }
+     case D3D12_RTV_DIMENSION_TEXTURE2D: {
+       if (ViewDesc.Texture2D.PlaneSlice)
+-        IMPLEMENT_ME
++        return E_INVALIDARG;
+       view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
+       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
+       view_descriptor.miplevelCount = 1;
+@@ -679,7 +679,7 @@ public:
+     }
+     case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
+       if (ViewDesc.Texture2DArray.PlaneSlice)
+-        IMPLEMENT_ME
++        return E_INVALIDARG;
+       view_descriptor.type = WMTTextureType2DArray;
+       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
+       view_descriptor.miplevelCount = 1;
+@@ -840,7 +840,10 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    if (TotalTileCount)
++      *TotalTileCount = 0;
++    if (SubresourceTilingCount)
++      *SubresourceTilingCount = 0;
+   };
+ };
+ 
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 3457dc0149bbd955a45998a8e87d01339447ea83..dccb7cc7c6a44e7a1fa39059147c898bf2e2268f 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -12,6 +12,7 @@ d3d12_src = [
+   'd3d12_occlusion_query.cpp',
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
++  'd3d12_pipeline_library.cpp',
+   'd3d12_query_heap.cpp',
+   'd3d12_resource_helper.cpp',
+   'd3d12_root_signature.cpp',

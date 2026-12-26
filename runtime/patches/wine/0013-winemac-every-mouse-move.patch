@@ -1,0 +1,30 @@
+diff --git a/dlls/winemac.drv/cocoa_main.m b/dlls/winemac.drv/cocoa_main.m
+--- a/dlls/winemac.drv/cocoa_main.m
++++ b/dlls/winemac.drv/cocoa_main.m
+@@ -94,9 +94,24 @@
+     {
+         @autoreleasepool
+         {
+-            /* Never returns */
+-            [NSApp run];
++            [NSApp finishLaunching];
+         }
++
++        /* Not -[NSApplication run]: in current macOS it hands over the movements of the mouse once per update of
++         * the display, joined. Games turn the camera with them, so they need each one when it happens. */
++        for (;;)
++        {
++            @autoreleasepool
++            {
++                NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
++                                                    untilDate:[NSDate distantFuture]
++                                                       inMode:NSDefaultRunLoopMode
++                                                      dequeue:YES];
++                if (event)
++                    [NSApp sendEvent:event];
++                [NSApp updateWindows];
++            }
++        }
+     }
+ }
+ 

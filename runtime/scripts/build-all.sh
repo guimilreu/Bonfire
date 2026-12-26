@@ -1,19 +1,28 @@
 #!/bin/bash
 # Complete build of the engine from scratch, in the only order that works:
-# `make install` of Wine overwrites the DLLs of DXMT, so DXMT always comes last.
+# `make install` of Wine overwrites the DLLs of DXMT, so DXMT comes after it, and trim-engine.sh
+# after everything.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 SCRIPTS_DIR="$RUNTIME_DIR/scripts"
 
-# Applies the Bonfire patches to a clone; does nothing for the ones already applied.
+# Applies the Bonfire patches to a clone, and records their names: two patches can change the same lines, so the
+# sources alone do not tell which ones are there.
 apply_patches() {
-  local repo="$1" patches="$2" patch
+  local repo="$1" patches="$2" patch name record
+  record="$(git -C "$repo" rev-parse --absolute-git-dir)/bonfire-patches"
+  touch "$record"
   for patch in "$patches"/*.patch; do
     [ -e "$patch" ] || continue
-    if git -C "$repo" apply --reverse --check "$patch" 2>/dev/null; then
+    name="$(basename "$patch")"
+    if grep -qxF "$name" "$record"; then
       continue
     fi
-    git -C "$repo" apply "$patch"
+    # A clone from before the record existed: what can be reversed is already there.
+    if ! git -C "$repo" apply --reverse --check "$patch" 2>/dev/null; then
+      git -C "$repo" apply --whitespace=nowarn "$patch"
+    fi
+    echo "$name" >> "$record"
   done
 }
 
@@ -34,6 +43,13 @@ apply_patches "$SRC_DIR/dxmt" "$RUNTIME_DIR/patches/dxmt"
 "$SCRIPTS_DIR/build-llvm.sh"
 "$SCRIPTS_DIR/build-freetype.sh"
 "$SCRIPTS_DIR/build-gnutls.sh"
+"$SCRIPTS_DIR/build-media.sh"
+"$SCRIPTS_DIR/build-sdl.sh"
+"$SCRIPTS_DIR/build-moltenvk.sh"
 "$SCRIPTS_DIR/build-wine.sh"
 "$SCRIPTS_DIR/build-mono.sh"
 "$SCRIPTS_DIR/build-dxmt.sh"
+"$SCRIPTS_DIR/build-d3d9.sh"
+"$SCRIPTS_DIR/build-warmup.sh"
+"$SCRIPTS_DIR/collect-licenses.sh"
+"$SCRIPTS_DIR/trim-engine.sh"

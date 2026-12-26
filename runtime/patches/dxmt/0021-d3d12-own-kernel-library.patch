@@ -1,0 +1,122 @@
+d3d12: a kernel library of its own
+
+The occlusion query resolve of upstream 44ae9a6 adds its kernel to the library that d3d11 embeds. A separate library
+keeps the d3d12 work out of the files that d3d11 uses. The kernel itself comes from that commit.
+
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 744adcbe26ee8826c6d7e18d0a719901736ead30..c6378081d00ee412cbe59b1c937cdec31fae78a6 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -145,7 +145,7 @@ public:
+     fence_ = metal_device.newFence();
+ 
+     WMT::Reference<WMT::Error> err;
+-    auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
++    auto occlusion_query_resolve_function = device_->GetKernelLibrary().newFunction("cs_occlusion_query_resolve");
+     pso_occlusion_query_resolve_ = metal_device.newComputePipelineState(occlusion_query_resolve_function, err);
+ 
+     if (err || !pso_occlusion_query_resolve_)
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index ef399403e252d0fc6a5fc9f8e1bb1b9d1cde12b6..2a2a96bbb8c0329aaebaa3c655c385f2a0af9104 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -27,6 +27,7 @@
+ #include <map>
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
++#include "d3d12_kernels.h"
+ 
+ namespace dxmt {
+ 
+@@ -45,6 +46,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   std::map<uint64_t, BufferAllocation *> interval_map_;
+ 
+   InternalCommandLibrary command_library;
++  WMT::Reference<WMT::Library> kernel_library_;
+   FormatCapabilityInspector format_inspector_;
+ 
+   D3D_FEATURE_LEVEL min_feature_level_;
+@@ -65,6 +67,11 @@ public:
+       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
+       return E_FAIL;
+     }
++    kernel_library_ = GetMTLDevice().newLibrary(d3d12_kernels, d3d12_kernels_len, err);
++    if (!kernel_library_) {
++      ERR("Failed to create d3d12 kernel library: ", err.description().getUTF8String());
++      return E_FAIL;
++    }
+     format_inspector_.Inspect(GetMTLDevice());
+     
+     WMTDepthStencilInfo info{};
+@@ -1321,6 +1328,11 @@ public:
+     return command_library;
+   }
+ 
++  WMT::Library
++  GetKernelLibrary() {
++    return kernel_library_;
++  }
++
+   virtual FormatCapability
+   GetMTLPixelFormatCapability(WMTPixelFormat Format) final {
+     Format = ORIGINAL_FORMAT(Format);
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b5ef8da5d5fa2407642d072708d1b0a7027765ec..caff813b739f01d670da20108b8922b21df2c65c 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -192,6 +192,8 @@ public:
+ 
+   virtual InternalCommandLibrary& GetLib() = 0;
+ 
++  virtual WMT::Library GetKernelLibrary() = 0;
++
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+ 
+   EventListener event_listener;
+diff --git a/src/d3d12/d3d12_kernels.metal b/src/d3d12/d3d12_kernels.metal
+new file mode 100644
+index 0000000000000000000000000000000000000000..719a73ae4e3bfcc2c7a573abcebdfc401bb13e65
+--- /dev/null
++++ b/src/d3d12/d3d12_kernels.metal
+@@ -0,0 +1,21 @@
++#include <metal_stdlib>
++
++using namespace metal;
++
++struct DXMTOcclusionQueryResolveInfo {
++  ulong visibility_offset_start;
++  ulong visibility_offset_end;
++  device ulong2 * resolve_dst;
++};
++
++[[kernel]] void cs_occlusion_query_resolve(
++  uint id [[threadgroup_position_in_grid]],
++  constant DXMTOcclusionQueryResolveInfo* infos [[buffer(0)]],
++  constant ulong* visibility_buffer [[buffer(1)]]
++) {
++  constant auto& info = infos[id];
++  ulong accum = 0;
++  for (auto i = info.visibility_offset_start; i < info.visibility_offset_end; i++)
++    accum += visibility_buffer[i];
++  *info.resolve_dst = ulong2(accum, !!accum);
++}
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 175fb703dc9b3daf74c729abcaf2cabc4606bb28..3457dc0149bbd955a45998a8e87d01339447ea83 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -21,10 +21,14 @@ d3d12_src = [
+   '../d3d10/d3d10_blob.cpp',
+ ]
+ 
++d3d12_shaders_ir = metalir_generator.process(['d3d12_kernels.metal'], extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0'])
++d3d12_shaders_lib = metallib_generator.process(d3d12_shaders_ir)
++d3d12_shaders_header = hexdump_generator.process(d3d12_shaders_lib)
++
+ d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ d3d12_link_depends = []
+ 
+-d3d12_dll = shared_library('d3d12', d3d12_src,
++d3d12_dll = shared_library('d3d12', d3d12_src, d3d12_shaders_header,
+   name_prefix         : '',
+   dependencies        : [ dxgi_dep, dxmt_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
+   include_directories : [ dxmt_include_path ],

@@ -1,0 +1,78 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 9dc0d47..65e25e2 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -25,6 +25,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <ctype.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+@@ -1240,6 +1241,39 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
+ }
+ 
+ 
++/***********************************************************************
++ *           use_dxvk
++ *
++ * Bonfire: DXVK is installed in its own folder, beside the d3d8 and d3d9 of Wine. BONFIRE_WINED3D has the
++ * executables that get those of Wine, separated by ';', or "*" for all. It is a list because the games of
++ * a store client share its environment.
++ */
++static BOOL use_dxvk( const char *dll )
++{
++    const char *next, *list = getenv( "BONFIRE_WINED3D" );
++    const UNICODE_STRING *image;
++    const WCHAR *name;
++    size_t i, len = 0;
++
++    if (strcmp( dll, "d3d8.dll" ) && strcmp( dll, "d3d9.dll" )) return FALSE;
++    if (!list) return TRUE;
++    if (!strcmp( list, "*" )) return FALSE;
++
++    /* not set yet when the first modules are loaded */
++    image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
++    name = image->Buffer + image->Length / sizeof(WCHAR);
++    while (name > image->Buffer && name[-1] != '\\' && name[-1] != '/') { name--; len++; }
++    for (; *list; list = *next ? next + 1 : next)
++    {
++        if (!(next = strchr( list, ';' ))) next = list + strlen( list );
++        if (next - list != len) continue;
++        for (i = 0; i < len; i++) if (name[i] > 127 || tolower( name[i] ) != tolower( list[i] )) break;
++        if (i == len) return FALSE;
++    }
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *           find_builtin_dll
+  */
+@@ -1275,7 +1309,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+             pe_build_dir = alt_build_dir;
+         maxlen = max( strlen(build_dir), strlen(pe_build_dir) ) + sizeof("/programs/") + len;
+     }
+-    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-windows") + sizeof(".so");
++    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/dxvk/aarch64-windows") + sizeof(".so");
+ 
+     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
+ 
+@@ -1324,6 +1358,16 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+     }
+ 
++    if (dll_dir && use_dxvk( file + pos + 1 ))
++    {
++        ptr = prepend( file + pos, pe_dir, strlen(pe_dir) );
++        ptr = prepend( ptr, "/dxvk", sizeof("/dxvk") - 1 );
++        ptr = prepend( ptr, dll_dir, strlen(dll_dir) );
++        status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
++                                       load_machine, prefer_native, offset );
++        if (status != STATUS_DLL_NOT_FOUND) goto done;
++    }
++
+     for (i = 0; dll_paths[i]; i++)
+     {
+         ptr = file + pos;

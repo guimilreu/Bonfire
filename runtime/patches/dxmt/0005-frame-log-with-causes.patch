@@ -1,0 +1,924 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 90e070382a9f9c7f24fb1f40f97a6c9cb033a477..fb08aa332bef190ba8ad80ce6a6dd27b1d99a893 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -285,7 +285,10 @@ public:
+         TRACE("staging map block");
+         auto& statistics = cmd_queue.CurrentFrameStatistics();
+         auto t0 = clock::now();
+-        cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
++        {
++          FrameTiming::Scope timing(FrameTiming::SyncWait);
++          cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
++        }
+         auto t1 = clock::now();
+         statistics.sync_count++;
+         statistics.sync_interval += (t1 - t0);
+@@ -486,6 +489,7 @@ public:
+     }
+     if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+       cmd_queue.CurrentFrameStatistics().event_stall++;
++      FrameTiming::add(FrameTiming::QueryPolls, 1);
+       Flush();
+     }
+     return hr;
+@@ -597,6 +601,7 @@ public:
+     uint64_t seq = cmd_queue.CurrentSeqId();
+     if(!InvalidateCurrentPass())
+       Commit();
++    FrameTiming::Scope timing(FrameTiming::SyncWait);
+     cmd_queue.WaitCPUFence(seq);
+   };
+ 
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 8ea32beb4753aee421140ccf4a8215de2d3ea1d8..1d1ca395b104fa5684bdb6d75b51b9656b70257a 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -47,7 +47,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    WaitUntilReady(ready_);
+     *pPipeline = {state_};
+   }
+ 
+@@ -96,7 +96,11 @@ public:
+     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
+     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+ 
+-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    {
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
++      state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    }
++    FrameTiming::add(FrameTiming::Pipelines, 1);
+ 
+     if (state_ == nullptr) {
+       ERR("Failed to create PSO: ", err.description().getUTF8String());
+@@ -151,7 +155,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    WaitUntilReady(ready_);
+     *pPipeline = {state_};
+   }
+ 
+@@ -172,7 +176,11 @@ public:
+     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
+     info.immutable_buffers = (1 << 29) | (1 << 30);
+ 
+-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
++    {
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
++      state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
++    }
++    FrameTiming::add(FrameTiming::Pipelines, 1);
+ 
+     if (!state_) {
+       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 1a9c4f465de3d2199cc145df783eef6b11332835..d826a4bbf2ee2cb0ac3e2087864541e5d5e8b6d2 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -5,6 +5,7 @@
+ #include "d3d11_input_layout.hpp"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_state_object.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "util_hash.hpp"
+ 
+ struct MTL_GRAPHICS_PIPELINE_DESC {
+@@ -140,6 +141,16 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+ 
+ namespace dxmt {
+ 
++/* encoding thread: a draw cannot be encoded without its pipeline */
++inline void
++WaitUntilReady(std::atomic_bool &ready) {
++  if (ready.load(std::memory_order_acquire))
++    return;
++  FrameTiming::Scope timing(FrameTiming::PipelineWait);
++  FrameTiming::add(FrameTiming::PipelineWaits, 1);
++  ready.wait(false, std::memory_order_acquire);
++}
++
+ class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
+ public:
+   /**
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index ec17d048caefd096fa2aae51fb749123c4c9306f..50e9edb5ac34633cf6228de1c7eb6caaf1fdd269 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -219,6 +219,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   CachedSM50Shader *CreateShader(const void *pBytecode,
+                                  uint32_t BytecodeLength) {
++    FrameTiming::Scope timing(FrameTiming::ShaderCreate);
+     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
+     {
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index efa605e26df8df7776cae71effe9c174633d864a..54db6748b604340e23945b95d0ea13adf80b5596 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -63,7 +63,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    WaitUntilReady(ready_);
+     *pPipeline = {state_mesh_};
+   }
+ 
+@@ -131,7 +131,11 @@ public:
+ 
+     info.raster_sample_count = SampleCount;
+ 
+-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    {
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
++      state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    }
++    FrameTiming::add(FrameTiming::Pipelines, 1);
+ 
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 8b7f1f33be40a85b9dcb7ced913a99e56c709415..37825c59256d6ed607a86c00dbca254a7790138f 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -91,7 +91,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    WaitUntilReady(ready_);
+     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                   hull_reflection.ThreadsPerPatch};
+   }
+@@ -173,8 +173,11 @@ public:
+ 
+     {
+       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+-      state_rasterization_ =
+-          device_->GetMTLDevice().newRenderPipelineState(info, err);
++      {
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
++      state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    }
++    FrameTiming::add(FrameTiming::Pipelines, 1);
+     }
+     if (state_rasterization_ == nullptr) {
+       ERR("Failed to create tessellation raster PSO: ",
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index e11d16c7b8b188a41c31678810e4d6f3b79e1535..fcab575111c2120e97a68144fa46b70f93205239 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -3,6 +3,7 @@
+ #include "airconv_public.h"
+ #include "config/config.hpp"
+ #include "d3d11_input_layout.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include <mutex>
+ 
+@@ -52,6 +53,7 @@ public:
+     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+ 
+     while (lib_data != nullptr) {
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
+       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+ 
+       if (err || !library) {
+@@ -72,13 +74,19 @@ public:
+ 
+     if (!lib_data) {
+       SM50_COMPILED_BITCODE bitcode;
+-      sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
++      sm50_bitcode_t compile_result;
++      {
++        FrameTiming::Scope timing(FrameTiming::ShaderTranslate);
++        compile_result = proc(func_name.c_str(), &sm50_common);
++      }
++      FrameTiming::add(FrameTiming::Shaders, 1);
+ 
+       if (!compile_result)
+         return this;
+ 
+       SM50GetCompiledBitcode(compile_result, &bitcode);
+       lib_data = WMT::MakeDispatchData(bitcode.Data, bitcode.Size);
++      FrameTiming::Scope timing(FrameTiming::MetalCompile);
+       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+ 
+       if (err) {
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 6d797ce5d60933aaa6c360fecd513acca6eb79db..e0262e828a923d3aacf9dddbede896487309f04d 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -115,6 +115,50 @@ public:
+   };
+ };
+ 
++/* The rows are written once per second by a thread of their own: a busy disk can hold a write for several ms. */
++class FrameLog {
++public:
++  FrameLog(FILE *file, const char *header) :
++      file_(file),
++      pending_(header),
++      thread_([this]() {
++        env::setThreadName("dxmt-frame-log");
++        std::unique_lock<dxmt::mutex> lock(mutex_);
++        for (bool last = false; !last;) {
++          last = stop_.wait_for(lock, std::chrono::seconds(1), [this]() { return stopping_; });
++          auto rows = std::exchange(pending_, {});
++          lock.unlock();
++          std::fwrite(rows.data(), 1, rows.size(), file_);
++          std::fflush(file_);
++          lock.lock();
++        }
++      }) {}
++
++  ~FrameLog() {
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      stopping_ = true;
++    }
++    stop_.notify_one();
++    thread_.join();
++    std::fclose(file_);
++  }
++
++  void
++  add(const char *row) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    pending_ += row;
++  }
++
++private:
++  FILE *file_;
++  dxmt::mutex mutex_;
++  dxmt::condition_variable stop_;
++  bool stopping_ = false;
++  std::string pending_;
++  dxmt::thread thread_;
++};
++
+ template <bool EnableMetalFX>
+ class MTLD3D11SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D11Device> {
+ public:
+@@ -185,11 +229,16 @@ public:
+     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
+ 
+     if (auto path = env::getEnvVar("DXMT_FRAME_LOG"); !path.empty()) {
+-      frame_log_ = std::fopen(path.c_str(), "w");
+-      if (frame_log_)
+-        std::fputs("frame,t_ns,commit_ns,sync_ns,encode_prepare_ns,encode_flush_ns,drawable_block_ns,"
+-                   "present_latency_ns,latency,cmdbufs,present_to_encode_ns\n", frame_log_);
+-      else
++      if (auto file = std::fopen(path.c_str(), "w")) {
++        FrameTiming::enabled = true;
++        frame_log_ = std::make_unique<FrameLog>(
++            file,
++            "frame,t_ns,commit_ns,sync_ns,encode_prepare_ns,encode_flush_ns,drawable_block_ns,"
++            "present_latency_ns,latency,cmdbufs,present_to_encode_ns,game_drawable_ns,pipeline_wait_ns,"
++            "pipeline_waits,shader_create_ns,translate_ns,shaders,metal_ns,pipelines,resource_ns,resources,"
++            "heap_ns,release_ns,gpu_ns,query_polls,game_cpu_ns,disk_read_bytes,gpu_upload_ns\n"
++        );
++      } else
+         WARN("DXMT_FRAME_LOG: failed to open ", path);
+     }
+ 
+@@ -223,8 +272,6 @@ public:
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
+-    if (frame_log_)
+-      std::fclose(frame_log_);
+   };
+ 
+   HRESULT
+@@ -766,6 +813,7 @@ public:
+       return DXGI_ERROR_INVALID_CALL;
+ 
+     auto present_called = clock::now();
++    FrameTiming::setGameThread();
+     HRESULT hr = S_OK;
+     bool window_minimized = wsi::isMinimized(hWnd);
+     if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
+@@ -849,20 +897,40 @@ public:
+     hud.begin();
+     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
+     if (frame_log_) {
+-      // One row per present. t_ns and present_to_encode_ns belong to the frame being presented now;
+-      // the other columns are the finished statistics of the frame before it.
++      // One row per present. Times and amounts are what was spent since the row before, on any thread, so that they
++      // add up to the interval between the two t_ns. The app reads this: add columns at the end, never change one.
++      auto totals = FrameTiming::read();
++      std::array<uint64_t, 2> usage{};
++      WMTThreadUsage(FrameTiming::gameThread(), &usage[0], &usage[1]);
++      auto spent = [&](FrameTiming::Counter counter) {
++        auto now = totals[counter], before = logged_totals_[counter];
++        return (unsigned long long)(now > before ? now - before : 0);
++      };
++      auto used = [&](unsigned i) {
++        return (unsigned long long)(usage[i] > logged_usage_[i] ? usage[i] - logged_usage_[i] : 0);
++      };
+       auto ns = [](clock::duration d) {
+         return (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+       };
+-      std::fprintf(
+-          frame_log_, "%llu,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%u,%u,%lld\n", (unsigned long long)frame_id,
+-          ns(clock::now().time_since_epoch()), ns(frame.commit_interval), ns(frame.sync_interval),
+-          ns(frame.encode_prepare_interval), ns(frame.encode_flush_interval), ns(frame.drawable_blocking_interval),
+-          ns(frame.present_latency_interval), frame.latency, frame.command_buffer_count,
+-          ns(clock::now() - present_called)
++      char row[1024];
++      std::snprintf(
++          row, sizeof(row),
++          "%llu,%lld,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%lld,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
++          "%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++          (unsigned long long)frame_id, ns(clock::now().time_since_epoch()), spent(FrameTiming::CommitWait),
++          spent(FrameTiming::SyncWait), spent(FrameTiming::EncodePrepare), spent(FrameTiming::EncodeFlush),
++          spent(FrameTiming::DrawableWait), spent(FrameTiming::LatencyWait), frame.latency,
++          spent(FrameTiming::CommandBuffers), ns(clock::now() - present_called), spent(FrameTiming::GameDrawableWait),
++          spent(FrameTiming::PipelineWait), spent(FrameTiming::PipelineWaits), spent(FrameTiming::ShaderCreate),
++          spent(FrameTiming::ShaderTranslate), spent(FrameTiming::Shaders), spent(FrameTiming::MetalCompile),
++          spent(FrameTiming::Pipelines), spent(FrameTiming::Resource), spent(FrameTiming::Resources),
++          spent(FrameTiming::Heap), spent(FrameTiming::Release), spent(FrameTiming::GpuBusy),
++          spent(FrameTiming::QueryPolls), used(0), used(1),
++          spent(FrameTiming::GpuUpload)
+       );
+-      if (frame_id % 64 == 0)
+-        std::fflush(frame_log_);
++      logged_totals_ = totals;
++      logged_usage_ = usage;
++      frame_log_->add(row);
+     }
+     auto &average = statistics.average();
+     Flags<FeatureCompatibility> flags = frame.compatibility_flags;
+@@ -1126,7 +1194,9 @@ private:
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+   HUDState hud;
+-  FILE *frame_log_ = nullptr;
++  std::unique_ptr<FrameLog> frame_log_;
++  FrameTiming::Totals logged_totals_{};
++  std::array<uint64_t, 2> logged_usage_{};
+   Rc<Presenter> presenter;
+   ModeSetGuard modeset_guard_;
+   dxmt::mutex mutex_;
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 9a4139d719e8768761a44f1609eac2610198c879..4b4fa4974d4e7271483da241f4f2451f5b848b15 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_buffer.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "dxmt_format.hpp"
+ #include "thread.hpp"
+ #include "util_likely.hpp"
+@@ -170,6 +171,8 @@ Buffer::createView(BufferViewDescriptor const &descriptor) {
+ 
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
++  FrameTiming::Scope timing(FrameTiming::Resource);
++  FrameTiming::add(FrameTiming::Resources, 1);
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index fd1b2ef3b3f8f3aff9023b1421bf7f3369d56558..f9e12eaaaed7a3f2555330cf2cd72afea20c1096 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -104,8 +104,12 @@ CommandQueue::CommitCurrentChunk() {
+   ready_for_encode.fetch_add(1, std::memory_order_release);
+   ready_for_encode.notify_one();
+ 
++  FrameTiming::add(FrameTiming::CommandBuffers, 1);
+   auto t0 = clock::now();
+-  chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
++  {
++    FrameTiming::Scope timing(FrameTiming::CommitWait);
++    chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
++  }
+   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
+   auto t1 = clock::now();
+   statistics.commit_interval += (t1 - t0);
+@@ -208,10 +212,24 @@ CommandQueue::WaitForFinishThread() {
+       }
+     }
+ 
++    if (FrameTiming::enabled) {
++      // command buffers overlap on the GPU, and overlapped time counts once
++      auto begin = std::max(chunk.attached_cmdbuf.gpuStartTime(), gpu_busy_until_);
++      auto end = chunk.attached_cmdbuf.gpuEndTime();
++      if (end > begin) {
++        FrameTiming::add(FrameTiming::GpuBusy, end - begin);
++        gpu_busy_until_ = end;
++      }
++      initializer.logUploads(chunk.resource_initializer_event_id);
++    }
++
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+ 
+-    chunk.reset();
++    {
++      FrameTiming::Scope timing(FrameTiming::Release);
++      chunk.reset();
++    }
+     cpu_coherent.signal(internal_seq);
+     chunk_ongoing.fetch_sub(1, std::memory_order_release);
+     chunk_ongoing.notify_one();
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7e267b4c7f7af821cba5a4b97d07a87c5c..4e04121626834b59f5c548b1d4104781b69b3fb0 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -26,6 +26,7 @@
+ #include "dxmt_command_list.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_counter.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_resource_initializer.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
+@@ -113,13 +114,17 @@ public:
+     );
+     auto& statistics = enc.currentFrameStatistics();
+     auto t0 = clock::now();
+-    list_enc.execute(enc);
++    {
++      FrameTiming::Scope timing(FrameTiming::EncodePrepare);
++      list_enc.execute(enc);
++    }
+     attached_cmdbuf = cmdbuf;
+     auto t1 = clock::now();
+     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
+     auto t2 = clock::now();
+     statistics.encode_prepare_interval += (t1 - t0);
+     statistics.encode_flush_interval += (t2 - t1);
++    FrameTiming::add(FrameTiming::EncodeFlush, std::chrono::nanoseconds(t2 - t1).count());
+   };
+ 
+   uint64_t chunk_id;
+@@ -171,6 +176,7 @@ private:
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
+   uint32_t max_latency_ = 3;
++  uint64_t gpu_busy_until_ = 0; // finishing thread only
+ 
+   dxmt::thread encodeThread;
+   dxmt::thread finishThread;
+@@ -264,6 +270,7 @@ public:
+     statistics.at(frame_count).reset();
+     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
+     if (likely(frame_count > max_latency_)) {
++      FrameTiming::Scope timing(FrameTiming::LatencyWait);
+       auto t0 = clock::now();
+       frame_latency_fence_.wait(frame_count - max_latency_);
+       auto t1 = clock::now();
+diff --git a/src/dxmt/dxmt_frame_timing.hpp b/src/dxmt/dxmt_frame_timing.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e45765a8c6986f44b83953cf9004bc4e8c5a1b8b
+--- /dev/null
++++ b/src/dxmt/dxmt_frame_timing.hpp
+@@ -0,0 +1,121 @@
++#pragma once
++
++#include "winemetal.h"
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace dxmt {
++
++/**
++Where the time between two presents went, for the frame log (DXMT_FRAME_LOG).
++
++Counters only grow, and the log writes how much each one grew since the row before. A stall therefore lands in the
++frame that was late, whatever thread it happened on; statistics tagged with a frame number cannot do that, because the
++encoding thread stalls on one frame while the game is already in the next.
++*/
++class FrameTiming {
++public:
++  enum Counter : unsigned {
++    /* the game's thread, waiting */
++    CommitWait,
++    SyncWait,
++    LatencyWait,
++    GameDrawableWait,
++    /* the encoding thread, from the game's commands to a list for Metal; the log is written in the middle of it */
++    EncodePrepare,
++    /* the game's thread, working for D3D */
++    ShaderCreate,
++    /* the encoding thread */
++    PipelineWait,
++    DrawableWait,
++    EncodeFlush,
++    /* any thread; threads add up */
++    ShaderTranslate,
++    MetalCompile,
++    Resource,
++    Heap,
++    Release,
++    GpuBusy,
++    GpuUpload,
++    /* amounts, not time */
++    PipelineWaits,
++    Shaders,
++    Pipelines,
++    Resources,
++    QueryPolls,
++    CommandBuffers,
++    CounterCount,
++  };
++  using clock = std::chrono::steady_clock;
++  using Totals = std::array<uint64_t, CounterCount>;
++
++  /* set once, before the first frame; everything below does nothing without it */
++  static inline bool enabled = false;
++
++  static uint64_t
++  now() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
++  }
++
++  static void
++  add(Counter counter, uint64_t value) {
++    if (enabled)
++      totals_[counter].fetch_add(value, std::memory_order_relaxed);
++  }
++
++  /* only for the thread that presents: the log needs to know which thread is the game's */
++  static void
++  setGameThread() {
++    static thread_local bool known = false;
++    if (!enabled || known)
++      return;
++    known = true;
++    game_thread_.store(WMTCurrentThreadPort(), std::memory_order_relaxed);
++  }
++
++  static uint32_t gameThread() { return game_thread_.load(std::memory_order_relaxed); }
++
++  static Totals
++  read() {
++    Totals result;
++    auto t = now();
++    for (unsigned i = 0; i < CounterCount; i++) {
++      // what is still going on already counts for the frame that it is delaying
++      auto since = i < kOngoing ? since_[i].load(std::memory_order_relaxed) : 0;
++      result[i] = totals_[i].load(std::memory_order_relaxed) + (since && t > since ? t - since : 0);
++    }
++    return result;
++  }
++
++  class Scope {
++  public:
++    Scope(Counter counter) : counter_(counter), begin_(enabled ? now() : 0) {
++      if (begin_ && counter_ < kOngoing)
++        since_[counter_].store(begin_, std::memory_order_relaxed);
++    }
++    ~Scope() {
++      if (!begin_)
++        return;
++      if (counter_ < kOngoing)
++        since_[counter_].store(0, std::memory_order_relaxed);
++      totals_[counter_].fetch_add(now() - begin_, std::memory_order_relaxed);
++    }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++
++  private:
++    Counter counter_;
++    uint64_t begin_;
++  };
++
++private:
++  /* the counters up to here belong to one thread each, so that one start time is enough */
++  static constexpr unsigned kOngoing = EncodePrepare + 1;
++  static inline std::array<std::atomic_uint64_t, CounterCount> totals_{};
++  static inline std::array<std::atomic_uint64_t, kOngoing> since_{};
++  static inline std::atomic_uint32_t game_thread_ = 0;
++};
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 56e1be15121b0c292a8fd94226cfed26f72e8e06..d431ccb88bdb106aceb614f839160cdbc0a4cfcb 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -176,8 +176,10 @@ Presenter::encodeCommands(
+     }
+     prefetched_drawable_ = {};
+   }
+-  if (drawable == nullptr)
++  if (drawable == nullptr) {
++    FrameTiming::Scope timing(FrameTiming::DrawableWait);
+     drawable = layer_.nextDrawable();
++  }
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+@@ -210,7 +212,10 @@ void
+ Presenter::prefetchDrawable() {
+   if (!prefetch_enabled_)
+     return;
+-  prefetched_drawable_ = layer_.nextDrawable();
++  {
++    FrameTiming::Scope timing(FrameTiming::DrawableWait);
++    prefetched_drawable_ = layer_.nextDrawable();
++  }
+   if (prefetched_drawable_ != nullptr)
+     prefetched_drawable_.retain();
+   drawable_ready_.signal(++prefetch_count_);
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 43cae755b23566ecbb82c97b979b5da63946ee6d..a6b57c60904116b230408f29791741450a2ae5df 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "Metal.hpp"
+ #include "dxmt_command.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "rc/util_rc.hpp"
+ #include "util_cpu_fence.hpp"
+ #include "winemetal.h"
+@@ -77,8 +78,10 @@ public:
+ 
+   /* thread calling Present */
+   void waitForDrawable() {
+-    if (prefetch_enabled_)
++    if (prefetch_enabled_) {
++      FrameTiming::Scope timing(FrameTiming::GameDrawableWait);
+       drawable_ready_.wait(frame_requested_);
++    }
+   }
+ 
+   ~Presenter();
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index b961a6a8673bfbe6e665d79769a0e7788cd416e2..eb9e216c70f73fb49f38dd2727e438a3850e059f 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -231,6 +231,7 @@ ResourceInitializer::initWithData(
+     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
+     size_t row_pitch, size_t depth_pitch, uint32_t format_flags
+ ) {
++  FrameTiming::Scope timing(FrameTiming::Resource);
+   auto width_sub = std::max(1u, texture->width() >> level);
+   auto height_sub = std::max(1u, texture->height() >> level);
+   auto depth_sub = std::max(1u, texture->depth() >> level);
+@@ -316,6 +317,7 @@ ResourceInitializer::initDepthStencilWithData(
+     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
+     size_t row_pitch, bool is_d24s8
+ ) {
++  FrameTiming::Scope timing(FrameTiming::Resource);
+   auto width_sub = std::max(1u, texture->width() >> level);
+   auto height_sub = std::max(1u, texture->height() >> level);
+ 
+@@ -381,6 +383,23 @@ ResourceInitializer::initDepthStencilWithData(
+   return current_seq_id_;
+ }
+ 
++void
++ResourceInitializer::logUploads(uint64_t seq_id) {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  while (!timed_uploads_.empty() && timed_uploads_.front().first <= seq_id) {
++    auto &cmdbuf = timed_uploads_.front().second;
++    cmdbuf.waitUntilCompleted(); // it has signaled already, and only its times may be missing
++    // most of a large upload is the kernel making its memory available, before the GPU starts
++    auto begin = std::max(cmdbuf.kernelStartTime(), uploads_logged_until_);
++    auto end = cmdbuf.gpuEndTime();
++    if (end > begin) {
++      FrameTiming::add(FrameTiming::GpuUpload, end - begin);
++      uploads_logged_until_ = end;
++    }
++    timed_uploads_.pop();
++  }
++}
++
+ std::uint64_t
+ ResourceInitializer::flushInternal() {
+   auto pool = WMT::MakeAutoreleasePool();
+@@ -390,6 +409,8 @@ ResourceInitializer::flushInternal() {
+   encode(cmdbuf);
+   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
+   cmdbuf.commit();
++  if (FrameTiming::enabled)
++    timed_uploads_.push({seq_id, cmdbuf});
+   reset();
+   cached_coherent_seq_id = upload_queue_event_.signaledValue();
+   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 187df0b45f87c990665748ffffe98c03e837501e..eb00567a1f778af575fc6b908bdbbd5eeb6fb3c4 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -56,6 +56,9 @@ public:
+    */
+   uint64_t flushToWait();
+ 
++  /* finishing thread: adds the uploads up to this event id, which have all ended, to the frame log */
++  void logUploads(uint64_t seq_id);
++
+   void
+   wait(uint64_t seq_id, uint64_t timeout = -1) {
+     if (cached_coherent_seq_id >= seq_id)
+@@ -161,6 +164,10 @@ private:
+   ClearRenderPassInfo *clear_render_pass_tail;
+ 
+   AllocationRefTracking ref_tracker;
++
++  /* only filled while the frame log is on */
++  std::queue<std::pair<uint64_t, WMT::Reference<WMT::CommandBuffer>>> timed_uploads_;
++  uint64_t uploads_logged_until_ = 0;
+ };
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 5c92d92fb128d2d50af56b921351a891ab425eb5..802aa7891db70998466842eee3598f39c645bca0 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "dxmt_frame_timing.hpp"
+ #include "Metal.hpp"
+ #include "log/log.hpp"
+ #include "thread.hpp"
+@@ -228,6 +229,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+     }
+     break;
+   }
++  FrameTiming::Scope timing(FrameTiming::Heap);
+   fifo.push({
+       .allocated_size = 0,
+       .total_size = block_size,
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 0e5b4bd7aad917c21576c6abf51cbb13ead2e7b0..c42f24dc9c1499e62e36e9d5654f77ce70d02ef9 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "dxmt_frame_timing.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -175,6 +176,8 @@ Texture::Texture(
+ 
+ Rc<TextureAllocation>
+ Texture::allocate(Flags<TextureAllocationFlag> flags) {
++  FrameTiming::Scope timing(FrameTiming::Resource);
++  FrameTiming::add(FrameTiming::Resources, 1);
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 8224a0c2fe5a0168d8ffc1c583ae0c032908363d..9fa523a4d01f00093aafdeebdb05510cf271d1af 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -664,6 +664,16 @@ public:
+     return LogContainer{MTLCommandBuffer_logs(handle)};
+   }
+ 
++  uint64_t
++  kernelStartTime() {
++    return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyKernelStartTime);
++  }
++
++  uint64_t
++  gpuStartTime() {
++    return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUStartTime);
++  }
++
+   uint64_t
+   gpuEndTime() {
+     return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUEndTime);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index d26c7a7af9b5a342152852385dd4ff9854d0285d..b3e74f1da141f71c8a2a8994ec9bcf673802a72f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8,7 +8,10 @@
+ #import <QuartzCore/QuartzCore.h>
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
++#include <libproc.h>
+ #include <mach/mach_port.h>
++#include <mach/thread_act.h>
++#include <pthread.h>
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
+@@ -3199,6 +3202,27 @@ _MTLTexture_getBytes(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS
++_WMTCurrentThreadPort(void *obj) {
++  struct unixcall_threadusage *params = obj;
++  params->port = pthread_mach_thread_np(pthread_self());
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTThreadUsage(void *obj) {
++  struct unixcall_threadusage *params = obj;
++  thread_basic_info_data_t info;
++  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++  struct rusage_info_v2 usage;
++  if (params->port && thread_info(params->port, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS)
++    params->ret_cpu_ns = (info.user_time.seconds + (uint64_t)info.system_time.seconds) * 1000000000ull +
++                         (info.user_time.microseconds + (uint64_t)info.system_time.microseconds) * 1000ull;
++  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0)
++    params->ret_disk_read_bytes = usage.ri_diskio_bytesread;
++  return STATUS_SUCCESS;
++}
++
+ /*
+  * Definition from cache.c
+  */
+@@ -3356,6 +3380,8 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_WMTCurrentThreadPort,
++    &_WMTThreadUsage,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3506,5 +3532,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_WMTCurrentThreadPort,
++    &_WMTThreadUsage,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index e5968e95f349ba04a4779e07e7cf882c2565d3d7..ce2872cbad175ca134c68bd62ba698c51de8a447 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1998,6 +1998,12 @@ WINEMETAL_API bool WMTBootstrapRegister(const char *name, mach_port_t mach_port)
+ 
+ WINEMETAL_API bool WMTBootstrapLookUp(const char *name, mach_port_t *mach_port);
+ 
++/* The port of the calling thread, valid while the thread lives. */
++WINEMETAL_API mach_port_t WMTCurrentThreadPort(void);
++
++/* Processor time of one thread of this process, and what the whole process has read from the disk. */
++WINEMETAL_API void WMTThreadUsage(mach_port_t thread, uint64_t *cpu_ns, uint64_t *disk_read_bytes);
++
+ WINEMETAL_API mach_port_t MTLSharedEvent_createMachPort(obj_handle_t event);
+ 
+ WINEMETAL_API obj_handle_t MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port);
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 42286c95ae045d983770220cd04ebe3c00a9c812..6b36926a7adf4df13ef2c7c723083e4561c71e77 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1331,3 +1331,22 @@ MTLTexture_getBytes(
+   params.bytes_per_image = bytes_per_image;
+   UNIX_CALL(145, &params);
+ }
++
++WINEMETAL_API mach_port_t
++WMTCurrentThreadPort(void) {
++  struct unixcall_threadusage params;
++  params.port = 0;
++  UNIX_CALL(146, &params);
++  return params.port;
++}
++
++WINEMETAL_API void
++WMTThreadUsage(mach_port_t thread, uint64_t *cpu_ns, uint64_t *disk_read_bytes) {
++  struct unixcall_threadusage params;
++  params.port = thread;
++  params.ret_cpu_ns = 0;
++  params.ret_disk_read_bytes = 0;
++  UNIX_CALL(147, &params);
++  *cpu_ns = params.ret_cpu_ns;
++  *disk_read_bytes = params.ret_disk_read_bytes;
++}
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 37645c959f8316d46510eb79c39f24b21ba5fb5b..c38780f416b56e526a2e6c1c6a37b68e8c3c48cb 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -350,6 +350,13 @@ struct unixcall_bootstrap {
+   uint32_t reserved;
+ };
+ 
++struct unixcall_threadusage {
++  uint32_t port;
++  uint32_t reserved;
++  uint64_t ret_cpu_ns;
++  uint64_t ret_disk_read_bytes;
++};
++
+ struct unixcall_mtlsharedevent_waituntilsignaledvalue {
+   obj_handle_t event;
+   uint64_t value;

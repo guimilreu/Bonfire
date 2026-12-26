@@ -1,5 +1,5 @@
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 2776e47..d26c7a7 100644
+index 2776e47fc7517ae9cb136943c72c6b28c4a78e7d..d26c7a7af9b5a342152852385dd4ff9854d0285d 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -1300,9 +1300,34 @@ _MTLBuffer_didModifyRange(void *obj) {
@@ -62,7 +62,7 @@ index 2776e47..d26c7a7 100644
  }
  
 diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
-index 97fffc7..e5968e9 100644
+index 97fffc7454cdcae87ea8494c49280b44dd7e67ab..e5968e95f349ba04a4779e07e7cf882c2565d3d7 100644
 --- a/src/winemetal/winemetal.h
 +++ b/src/winemetal/winemetal.h
 @@ -1773,6 +1773,8 @@ struct WMTLayerProps {

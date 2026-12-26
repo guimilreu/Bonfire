@@ -1,5 +1,5 @@
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index 53559c8..195facb 100644
+index e32145f08ae3b2e4fbb4974368875fa5874abb87..6d797ce5d60933aaa6c360fecd513acca6eb79db 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -25,6 +25,7 @@
@@ -45,7 +45,7 @@ index 53559c8..195facb 100644
    };
  
    HRESULT
-@@ -741,6 +756,7 @@ public:
+@@ -750,6 +765,7 @@ public:
      if (SyncInterval > 4)
        return DXGI_ERROR_INVALID_CALL;
  
@@ -53,7 +53,7 @@ index 53559c8..195facb 100644
      HRESULT hr = S_OK;
      bool window_minimized = wsi::isMinimized(hWnd);
      if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
-@@ -781,7 +797,7 @@ public:
+@@ -790,7 +806,7 @@ public:
      }
      if constexpr (EnableMetalFX) {
        chunk->emitcc([
@@ -62,7 +62,7 @@ index 53559c8..195facb 100644
          sync_state = SyncFrame(++presentation_count_),
          upscaled = upscaled_backbuffer_->texture(),
          scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
-@@ -795,17 +811,17 @@ public:
+@@ -804,17 +820,17 @@ public:
          ctx.upscale(backbuffer, upscaled, scaler);
          ctx.present(upscaled, presenter, vsync_duration, state.metadata);
          ReleaseSemaphore(present_semaphore_, 1, nullptr);
@@ -83,7 +83,7 @@ index 53559c8..195facb 100644
        });
      }
      device_context_->Commit();
-@@ -813,13 +829,32 @@ public:
+@@ -822,13 +838,32 @@ public:
      lock.unlock(); // since PresentBoundary() will and should only stall current thread
  
      cmd_queue.PresentBoundary();
@@ -117,7 +117,7 @@ index 53559c8..195facb 100644
      auto &average = statistics.average();
      Flags<FeatureCompatibility> flags = frame.compatibility_flags;
      char text[] = "---------------------------";
-@@ -1082,6 +1117,7 @@ private:
+@@ -1091,6 +1126,7 @@ private:
    double init_refresh_rate_ = DBL_MAX;
    int preferred_max_frame_rate = 0;
    HUDState hud;

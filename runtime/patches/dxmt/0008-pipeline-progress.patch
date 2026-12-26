@@ -1,0 +1,29 @@
+d3d11: say how many pipelines of earlier sessions are ready
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 3575ade0dc075f989d2a2cb60107030ab18423a8..3913dc8675db0265908480301e74176a7752bb3b 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -648,9 +648,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     auto start = clock::now();
+     auto records = store_->load();
+     std::unordered_map<Sha1Digest, const PipelineStore::Record *> shaders;
++    unsigned total = 0;
+     for (auto &record : records) {
+       if (record.kind == PipelineStore::Shader)
+         shaders.emplace(record.sha1, &record);
++      else if (record.kind == PipelineStore::Graphics || record.kind == PipelineStore::Compute)
++        total++;
+     }
+     std::vector<ThreadpoolWork *> jobs;
+     unsigned prepared = 0, unusable = 0;
+@@ -672,6 +675,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       } else {
+         unusable++;
+       }
++      // Bonfire reads this to show how far it is.
++      if (unsigned done = prepared + unusable; done % 20 == 0)
++        Logger::info(str::format("Pipelines of earlier sessions: ", done, " of ", total));
+     }
+     if (wait_for_jobs(0) && !records.empty())
+       Logger::info(str::format(

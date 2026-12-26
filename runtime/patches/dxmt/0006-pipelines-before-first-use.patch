@@ -1,0 +1,797 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index cd49560afb6ce1b901a7b8176075792e0717a36a..df57dd89a1b58a66982be4e130af340d526bdce8 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -58,12 +58,12 @@ public:
+       depthstencil_states_(this),
+       device_(device),
+       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
++    format_inspector_.Inspect(GetMTLDevice()); // the pipeline cache starts to work at once
+     commandlist_pool_ = InitializeCommandListPool(this);
+     pipeline_cache_ = InitializePipelineCache(this);
+     context_ = InitializeImmediateContext(this, device_.queue());
+     d3d10_ = std::make_unique<MTLD3D10Device>(this, context_.get());
+     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
+-    format_inspector_.Inspect(GetMTLDevice());
+   }
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 50e9edb5ac34633cf6228de1c7eb6caaf1fdd269..3575ade0dc075f989d2a2cb60107030ab18423a8 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -3,10 +3,12 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_pipeline.hpp"
++#include "d3d11_pipeline_store.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_tasks.hpp"
+ #include "log/log.hpp"
+ #include "sha1/sha1_util.hpp"
++#include "util_env.hpp"
+ #include "../d3d10/d3d10_shader.hpp"
+ #include "../d3d10/d3d10_input_layout.hpp"
+ #include <cstring>
+@@ -74,6 +76,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     MTL_SHADER_REFLECTION reflection_;
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
++    dxmt::mutex mutex_variants;
+ 
+   public:
+     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
+@@ -113,6 +116,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return arguments_info_buffer + reflection_.NumConstantBuffers;
+     };
+     virtual CompiledShader *get_shader(ShaderVariant variant) {
++      // pipelines of different kinds, which have a mutex each, can share a vertex shader
++      std::lock_guard<dxmt::mutex> lock(mutex_variants);
+       auto c = variants.insert({variant, nullptr});
+       if (c.second) {
+         c.first->second = std::visit(
+@@ -126,6 +131,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     }
+     virtual const Sha1Digest &sha1() { return sha1_; };
+ 
++    /* until the first pipeline that uses it is recorded */
++    std::vector<char> dxbc;
++
+ #ifdef DXMT_DEBUG
+     void *bytecode;
+     size_t bytecode_length;
+@@ -190,8 +198,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   ShaderCache& scache_;
+ 
+-  task_scheduler<ThreadpoolWork *> scheduler_;
+-
+   MTLD3D11Device *device;
+   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
+ 
+@@ -217,9 +223,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
+   dxmt::mutex mutex_cs_;
+ 
+-  CachedSM50Shader *CreateShader(const void *pBytecode,
+-                                 uint32_t BytecodeLength) {
++  // Its workers use everything above, so it has to be the first to go.
++  task_scheduler<ThreadpoolWork *> scheduler_;
++
++  std::shared_ptr<PipelineStore> store_;
++  dxmt::mutex mutex_store_thread_;
++  dxmt::condition_variable store_thread_cond_;
++  bool stopping_ = false;
++  dxmt::thread store_thread_;
++
++  CachedSM50Shader *CreateShader(const void *pBytecode, uint32_t BytecodeLength) {
+     FrameTiming::Scope timing(FrameTiming::ShaderCreate);
++    return FindOrCreateShader(pBytecode, BytecodeLength);
++  }
++
++  CachedSM50Shader *FindOrCreateShader(const void *pBytecode, uint32_t BytecodeLength) {
+     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
+     {
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+@@ -237,6 +255,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return nullptr;
+     }
+     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
++    if (store_)
++      shader->dxbc.assign((const char *)pBytecode, (const char *)pBytecode + BytecodeLength);
+     {
+       std::unique_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+@@ -324,7 +344,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
+                          UINT NumElements,
+                          IMTLD3D11InputLayout **ppInputLayout) override {
+-    std::lock_guard<dxmt::mutex> lock(mutex_ia_);
+     std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
+     uint32_t num_metal_ia_elements;
+     HRESULT hr;
+@@ -334,17 +353,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return hr;
+     }
+     buffer.resize(num_metal_ia_elements);
+-    if (!input_layouts.contains(buffer)) {
++    *ppInputLayout = ref(new MTLD3D11InputLayout(device, GetInputLayout(std::move(buffer))));
++    return hr;
++  }
++
++  ManagedInputLayout GetInputLayout(MTL_INPUT_LAYOUT_DESC &&elements) {
++    std::lock_guard<dxmt::mutex> lock(mutex_ia_);
++    auto &layout = input_layouts[elements];
++    if (!layout) {
+       uint32_t input_slot_mask = 0;
+-      for (auto &element : buffer) {
++      for (auto &element : elements) {
+         input_slot_mask |= (1 << element.Slot);
+       }
+-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
+-                                        std::move(buffer), input_slot_mask));
++      layout = std::make_unique<CachedInputLayout>(std::move(elements), input_slot_mask);
+     }
+-    *ppInputLayout =
+-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+-    return hr;
++    return layout.get();
+   }
+ 
+   HRESULT
+@@ -391,6 +414,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       D3D11_ASSERT(0 && "duplicated graphics pipeline");
+     } else {
+       scheduler_.submit(iter->second.get());
++      Record(*pDesc);
+     }
+     *ppPipeline = iter->second.get();
+   }
+@@ -409,6 +433,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       D3D11_ASSERT(0 && "duplicated geometry pipeline");
+     } else {
+       scheduler_.submit(iter->second.get());
++      Record(*pDesc);
+     }
+     *ppPipeline = iter->second.get();
+   }
+@@ -427,6 +452,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+     } else {
+       scheduler_.submit(iter->second.get());
++      Record(*pDesc);
+     }
+     *ppPipeline = iter->second.get();
+   }
+@@ -444,16 +470,247 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       D3D11_ASSERT(0 && "duplicated compute pipeline");
+     } else {
+       scheduler_.submit(iter->second.get());
++      Record(*pDesc);
+     }
+     *ppPipeline = iter->second.get();
+   }
+ 
++  Sha1Digest RecordShader(ManagedShader shader) {
++    if (!shader)
++      return {};
++    std::vector<char> dxbc;
++    {
++      std::unique_lock<std::shared_mutex> lock(mutex_shares);
++      dxbc.swap(static_cast<CachedSM50Shader *>(shader)->dxbc);
++    }
++    if (!dxbc.empty())
++      store_->add(PipelineStore::Shader, shader->sha1(), std::move(dxbc));
++    return shader->sha1();
++  }
++
++  template <typename Payload>
++  void AddRecord(PipelineStore::Kind kind, const Payload &payload, const MTL_INPUT_LAYOUT_DESC &elements = {}) {
++    auto head = reinterpret_cast<const char *>(&payload);
++    auto tail = reinterpret_cast<const char *>(elements.data());
++    std::vector<char> bytes(head, head + sizeof(payload));
++    bytes.insert(bytes.end(), tail, tail + elements.size() * sizeof(elements[0]));
++    auto sha1 = Sha1HashState::compute(bytes.data(), bytes.size());
++    store_->add(kind, sha1, std::move(bytes));
++  }
++
++  void Record(const MTL_COMPUTE_PIPELINE_DESC &desc) {
++    if (store_)
++      AddRecord(PipelineStore::Compute, RecordShader(desc.ComputeShader));
++  }
++
++  void Record(const MTL_GRAPHICS_PIPELINE_DESC &desc) {
++    // Stream output is rare, and would need its layout in the file too.
++    if (!store_ || desc.SOLayout)
++      return;
++    PipelineStore::GraphicsPayload payload{};
++    payload.vertex = RecordShader(desc.VertexShader);
++    payload.hull = RecordShader(desc.HullShader);
++    payload.domain = RecordShader(desc.DomainShader);
++    payload.geometry = RecordShader(desc.GeometryShader);
++    payload.pixel = RecordShader(desc.PixelShader);
++    D3D11_BLEND_DESC1 blend;
++    desc.BlendState->GetDesc1(&blend);
++    payload.alpha_to_coverage = blend.AlphaToCoverageEnable;
++    payload.independent_blend = blend.IndependentBlendEnable;
++    for (unsigned i = 0; i < 8; i++) {
++      auto &rt = blend.RenderTarget[i];
++      const uint8_t fields[10] = {(uint8_t)rt.BlendEnable,  (uint8_t)rt.LogicOpEnable,  (uint8_t)rt.SrcBlend,
++                                  (uint8_t)rt.DestBlend,    (uint8_t)rt.BlendOp,        (uint8_t)rt.SrcBlendAlpha,
++                                  (uint8_t)rt.DestBlendAlpha, (uint8_t)rt.BlendOpAlpha, (uint8_t)rt.LogicOp,
++                                  rt.RenderTargetWriteMask};
++      std::memcpy(payload.blend[i], fields, sizeof(fields));
++    }
++    payload.rasterization = desc.RasterizationEnabled;
++    payload.strip_topology = desc.GSStripTopology;
++    payload.color_count = desc.NumColorAttachments;
++    for (unsigned i = 0; i < desc.NumColorAttachments; i++)
++      payload.color_formats[i] = desc.ColorAttachmentFormats[i];
++    payload.depth_stencil_format = desc.DepthStencilFormat;
++    payload.topology = desc.TopologyClass;
++    payload.index_format = desc.IndexBufferFormat;
++    payload.sample_count = desc.SampleCount;
++    payload.sample_mask = desc.SampleMask;
++    payload.gs_passthrough = desc.GSPassthrough;
++    MTL_INPUT_LAYOUT_DESC elements;
++    if (desc.InputLayout) {
++      MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC *first;
++      auto count = desc.InputLayout->input_layout_element(&first);
++      elements.assign(first, first + count);
++      payload.has_input_layout = 1;
++      payload.input_elements = count;
++    }
++    AddRecord(PipelineStore::Graphics, payload, elements);
++  }
++
++  /* starts the work of one record; null if the record cannot be used */
++  ThreadpoolWork *Prepare(
++      const PipelineStore::Record &record, const std::unordered_map<Sha1Digest, const PipelineStore::Record *> &shaders
++  ) {
++    bool complete = true;
++    auto shader = [&](const Sha1Digest &sha1) -> ManagedShader {
++      if (sha1 == Sha1Digest{})
++        return nullptr;
++      auto dxbc = shaders.find(sha1);
++      auto result = dxbc == shaders.end()
++                        ? nullptr
++                        : FindOrCreateShader(dxbc->second->payload.data(), dxbc->second->payload.size());
++      complete &= result != nullptr;
++      return result;
++    };
++    if (record.kind == PipelineStore::Compute) {
++      Sha1Digest sha1;
++      if (record.payload.size() != sizeof(sha1))
++        return nullptr;
++      std::memcpy(&sha1, record.payload.data(), sizeof(sha1));
++      MTL_COMPUTE_PIPELINE_DESC desc{shader(sha1)};
++      if (!desc.ComputeShader)
++        return nullptr;
++      MTLCompiledComputePipeline *pipeline;
++      GetComputePipeline(&desc, &pipeline);
++      return pipeline;
++    }
++    PipelineStore::GraphicsPayload payload;
++    if (record.payload.size() < sizeof(payload))
++      return nullptr;
++    std::memcpy(&payload, record.payload.data(), sizeof(payload));
++    MTL_INPUT_LAYOUT_DESC elements;
++    auto layout_size = record.payload.size() - sizeof(payload);
++    if (payload.color_count > 8 || layout_size != uint64_t(payload.input_elements) * sizeof(elements[0]))
++      return nullptr;
++
++    MTL_GRAPHICS_PIPELINE_DESC desc{};
++    desc.VertexShader = shader(payload.vertex);
++    desc.HullShader = shader(payload.hull);
++    desc.DomainShader = shader(payload.domain);
++    desc.GeometryShader = shader(payload.geometry);
++    desc.PixelShader = shader(payload.pixel);
++    if (!complete || !desc.VertexShader || !desc.HullShader != !desc.DomainShader)
++      return nullptr;
++    D3D11_BLEND_DESC1 blend{};
++    blend.AlphaToCoverageEnable = payload.alpha_to_coverage;
++    blend.IndependentBlendEnable = payload.independent_blend;
++    for (unsigned i = 0; i < 8; i++) {
++      auto &fields = payload.blend[i];
++      blend.RenderTarget[i] = {
++          fields[0], fields[1], (D3D11_BLEND)fields[2], (D3D11_BLEND)fields[3], (D3D11_BLEND_OP)fields[4],
++          (D3D11_BLEND)fields[5], (D3D11_BLEND)fields[6], (D3D11_BLEND_OP)fields[7], (D3D11_LOGIC_OP)fields[8],
++          fields[9]
++      };
++    }
++    desc.BlendState = blend_states.GetStateObject(blend);
++    if (payload.has_input_layout) {
++      elements.resize(payload.input_elements);
++      std::memcpy(elements.data(), record.payload.data() + sizeof(payload), layout_size);
++      desc.InputLayout = GetInputLayout(std::move(elements));
++    }
++    desc.NumColorAttachments = payload.color_count;
++    for (unsigned i = 0; i < payload.color_count; i++)
++      desc.ColorAttachmentFormats[i] = (WMTPixelFormat)payload.color_formats[i];
++    desc.DepthStencilFormat = (WMTPixelFormat)payload.depth_stencil_format;
++    desc.TopologyClass = (WMTPrimitiveTopologyClass)payload.topology;
++    desc.RasterizationEnabled = payload.rasterization;
++    desc.SampleCount = payload.sample_count;
++    desc.GSStripTopology = payload.strip_topology;
++    desc.IndexBufferFormat = (SM50_INDEX_BUFFER_FORMAT)payload.index_format;
++    desc.SampleMask = payload.sample_mask;
++    desc.GSPassthrough = payload.gs_passthrough;
++
++    // the same choice as for a draw
++    if (desc.HullShader) {
++      MTLCompiledTessellationMeshPipeline *pipeline;
++      GetTessellationPipeline(&desc, &pipeline);
++      return pipeline;
++    }
++    if (desc.GeometryShader && desc.GSPassthrough == ~0u) {
++      MTLCompiledGeometryPipeline *pipeline;
++      GetGeometryPipeline(&desc, &pipeline);
++      return pipeline;
++    }
++    MTLCompiledGraphicsPipeline *pipeline;
++    GetGraphicsPipeline(&desc, &pipeline);
++    return pipeline;
++  }
++
++  /* true if the device goes away */
++  bool WaitToStop(std::chrono::milliseconds time) {
++    std::unique_lock<dxmt::mutex> lock(mutex_store_thread_);
++    return store_thread_cond_.wait_for(lock, time, [this]() { return stopping_; });
++  }
++
++  void PrepareAll() {
++    // Few at a time: a pipeline that a draw waits for then never stands behind many that nobody needs yet.
++    const size_t max_jobs = std::max(2u, dxmt::thread::hardware_concurrency() / 2);
++    auto start = clock::now();
++    auto records = store_->load();
++    std::unordered_map<Sha1Digest, const PipelineStore::Record *> shaders;
++    for (auto &record : records) {
++      if (record.kind == PipelineStore::Shader)
++        shaders.emplace(record.sha1, &record);
++    }
++    std::vector<ThreadpoolWork *> jobs;
++    unsigned prepared = 0, unusable = 0;
++    auto wait_for_jobs = [&](size_t count) {
++      while (std::erase_if(jobs, [](auto job) { return job->GetIsDone(); }), jobs.size() > count) {
++        if (WaitToStop(std::chrono::milliseconds(1)))
++          return false;
++      }
++      return !WaitToStop(std::chrono::milliseconds(0));
++    };
++    for (auto &record : records) {
++      if (record.kind != PipelineStore::Graphics && record.kind != PipelineStore::Compute)
++        continue;
++      if (!wait_for_jobs(max_jobs - 1))
++        return;
++      if (auto job = Prepare(record, shaders)) {
++        jobs.push_back(job);
++        prepared++;
++      } else {
++        unusable++;
++      }
++    }
++    if (wait_for_jobs(0) && !records.empty())
++      Logger::info(str::format(
++          "Pipelines of earlier sessions are ready: ", prepared, " in ",
++          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count(), " ms, ", unusable,
++          " could not be used"
++      ));
++  }
++
+ public:
+   PipelineCache(MTLD3D11Device *pDevice) :
+       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
+       device(pDevice),
+       blend_states(pDevice),
+-      so_layouts(pDevice) {};
++      so_layouts(pDevice),
++      store_(PipelineStore::open()) {
++    if (!store_)
++      return;
++    store_thread_ = dxmt::thread([this]() {
++      env::setThreadName("dxmt-pipeline-store");
++      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++      PrepareAll();
++      // once per second, so that the disk is never touched while a draw is being prepared
++      while (!WaitToStop(std::chrono::seconds(1)))
++        store_->writePending();
++    });
++  };
++
++  ~PipelineCache() {
++    if (!store_)
++      return;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_store_thread_);
++      stopping_ = true;
++    }
++    store_thread_cond_.notify_one();
++    store_thread_.join();
++    store_->writePending();
++  }
+ };
+ 
+ std::unique_ptr<MTLD3D11PipelineCacheBase>
+diff --git a/src/d3d11/d3d11_pipeline_store.cpp b/src/d3d11/d3d11_pipeline_store.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c742aea73a45d02361a74a8c79015da760421557
+--- /dev/null
++++ b/src/d3d11/d3d11_pipeline_store.cpp
+@@ -0,0 +1,122 @@
++#include "d3d11_pipeline_store.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
++#include "util_string.hpp"
++#include <cstring>
++#include <mutex>
++#include <windows.h>
++
++namespace dxmt {
++
++constexpr char kMagic[8] = {'D', 'X', 'M', 'T', 'P', 'S', 'O', '1'};
++/* Far above any real game; a file that keeps growing is a program that generates its shaders. */
++constexpr uint64_t kMaxFileSize = 256ull << 20;
++
++std::shared_ptr<PipelineStore>
++PipelineStore::open() {
++  static dxmt::mutex mutex;
++  static std::weak_ptr<PipelineStore> current;
++  std::lock_guard<dxmt::mutex> lock(mutex);
++  if (auto store = current.lock())
++    return store;
++  auto folder = env::getEnvVar("DXMT_PIPELINE_CACHE_PATH");
++  if (folder.empty())
++    return nullptr;
++  auto path = str::format(folder, "\\", env::getExeName(), ".pso");
++  // Without shared writing, a second copy of the game leaves the file alone.
++  auto file = CreateFileW(
++      str::tows(path.c_str()).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
++      FILE_ATTRIBUTE_NORMAL, nullptr
++  );
++  if (file == INVALID_HANDLE_VALUE) {
++    WARN("Pipelines will not be remembered, cannot open ", path);
++    return nullptr;
++  }
++  std::shared_ptr<PipelineStore> store(new PipelineStore(file));
++  current = store;
++  return store;
++}
++
++PipelineStore::~PipelineStore() {
++  writePending();
++  CloseHandle(file_);
++}
++
++std::vector<PipelineStore::Record>
++PipelineStore::load() {
++  std::lock_guard<dxmt::mutex> file_lock(file_mutex_);
++  std::vector<Record> records;
++  LARGE_INTEGER length{}, start{};
++  std::vector<char> data;
++  DWORD read = 0;
++  size_ = 0;
++  SetFilePointerEx(file_, start, nullptr, FILE_BEGIN);
++  if (GetFileSizeEx(file_, &length) && length.QuadPart > 0 && (uint64_t)length.QuadPart <= kMaxFileSize) {
++    data.resize(length.QuadPart);
++    if (!ReadFile(file_, data.data(), data.size(), &read, nullptr))
++      read = 0;
++  }
++  if (read >= sizeof(kMagic) && !std::memcmp(data.data(), kMagic, sizeof(kMagic))) {
++    size_ = sizeof(kMagic);
++    RecordHeader header;
++    while (read - size_ >= sizeof(header)) {
++      std::memcpy(&header, data.data() + size_, sizeof(header));
++      auto payload = data.data() + size_ + sizeof(header);
++      if (header.size > read - size_ - sizeof(header) || Sha1HashState::compute(payload, header.size) != header.sha1)
++        break;
++      records.push_back({(Kind)header.kind, header.sha1, {payload, payload + header.size}});
++      size_ += sizeof(header) + header.size;
++    }
++  }
++  if (!size_) {
++    SetFilePointerEx(file_, start, nullptr, FILE_BEGIN);
++    SetEndOfFile(file_);
++    DWORD written;
++    WriteFile(file_, kMagic, sizeof(kMagic), &written, nullptr);
++    size_ = sizeof(kMagic);
++  } else if (size_ != (uint64_t)length.QuadPart) {
++    WARN("The file of pipelines is damaged after ", records.size(), " records; the rest is dropped");
++    LARGE_INTEGER end;
++    end.QuadPart = size_;
++    SetFilePointerEx(file_, end, nullptr, FILE_BEGIN);
++    SetEndOfFile(file_);
++  }
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  for (auto &record : records) {
++    // the game may have used it before the file was read
++    if (!known_.insert(record.sha1).second)
++      std::erase_if(pending_, [&](auto &pending) { return pending.sha1 == record.sha1; });
++  }
++  return records;
++}
++
++void
++PipelineStore::add(Kind kind, const Sha1Digest &sha1, std::vector<char> &&payload) {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (known_.insert(sha1).second)
++    pending_.push_back({kind, sha1, std::move(payload)});
++}
++
++void
++PipelineStore::writePending() {
++  std::lock_guard<dxmt::mutex> file_lock(file_mutex_);
++  std::vector<Record> records;
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    records.swap(pending_);
++  }
++  for (auto &record : records) {
++    RecordHeader header{record.kind, (uint32_t)record.payload.size(), record.sha1};
++    if (size_ + sizeof(header) + header.size > kMaxFileSize)
++      return;
++    // in one write, so that a game that is ended leaves at most one record cut
++    std::vector<char> bytes(sizeof(header) + header.size);
++    std::memcpy(bytes.data(), &header, sizeof(header));
++    std::memcpy(bytes.data() + sizeof(header), record.payload.data(), header.size);
++    DWORD written = 0;
++    WriteFile(file_, bytes.data(), bytes.size(), &written, nullptr);
++    size_ += written;
++  }
++}
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_pipeline_store.hpp b/src/d3d11/d3d11_pipeline_store.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2d262142780f12894a7dc609d189294a0299582
+--- /dev/null
++++ b/src/d3d11/d3d11_pipeline_store.hpp
+@@ -0,0 +1,94 @@
++#pragma once
++
++#include "sha1/sha1_util.hpp"
++#include "thread.hpp"
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <type_traits>
++#include <unordered_set>
++#include <vector>
++
++namespace dxmt {
++
++/**
++The pipelines that a game used, kept between runs, so that they are built again at the next start instead of at the first
++draw that needs them. The caches below this one do not survive an update of DXMT or macOS; this file does, because it
++only holds what the game provided: its shaders and the state it drew them with.
++
++It is off without DXMT_PIPELINE_CACHE_PATH=<Windows path of a folder>. The file is <exe name>.pso:
++
++  8 bytes   "DXMTPSO1"; another number is another format, and the file starts again from nothing
++  records, little endian, in the order of first use:
++    u32     kind: 1 shader (the DXBC as the game gave it), 2 graphics pipeline, 3 compute pipeline
++    u32     size of the payload
++    20      SHA-1 of the payload
++    payload
++
++Records are only added, one write each. Reading stops at the first one that is cut or does not match its SHA-1, and the
++file is cut there. The number of pipelines is the number of records of kind 2 and 3, which a reader gets by jumping from
++header to header.
++*/
++class PipelineStore {
++public:
++  enum Kind : uint32_t { Shader = 1, Graphics = 2, Compute = 3 };
++
++  struct RecordHeader {
++    uint32_t kind;
++    uint32_t size;
++    Sha1Digest sha1;
++  };
++
++  struct Record {
++    Kind kind;
++    Sha1Digest sha1;
++    std::vector<char> payload;
++  };
++
++  /* payload of a graphics pipeline, followed by the elements of its input layout */
++  struct GraphicsPayload {
++    Sha1Digest vertex, hull, domain, geometry, pixel; /* zeros for a stage that is not used */
++    uint8_t alpha_to_coverage;
++    uint8_t independent_blend;
++    /* enable, logic op enable, src, dest, op, src alpha, dest alpha, op alpha, logic op, write mask */
++    uint8_t blend[8][10];
++    uint8_t rasterization;
++    uint8_t strip_topology;
++    uint32_t color_count;
++    uint32_t color_formats[8];
++    uint32_t depth_stencil_format;
++    uint32_t topology;
++    uint32_t index_format;
++    uint32_t sample_count;
++    uint32_t sample_mask;
++    uint32_t gs_passthrough;
++    uint32_t has_input_layout;
++    uint32_t input_elements;
++  };
++  static_assert(std::has_unique_object_representations_v<GraphicsPayload>, "padding would change the SHA-1");
++
++  /* One for all the devices of the process. Null when it is off, or when another process has the file of this game. */
++  static std::shared_ptr<PipelineStore> open();
++  ~PipelineStore();
++
++  /* everything in the file; it has to come before the first writePending */
++  std::vector<Record> load();
++
++  /* Records that are already there are ignored. Nothing touches the disk until writePending. */
++  void add(Kind kind, const Sha1Digest &sha1, std::vector<char> &&payload);
++
++  void writePending();
++
++private:
++  PipelineStore(void *file) : file_(file) {}
++
++  void *file_;
++  uint64_t size_ = 0;       // guarded, like the file, by file_mutex_
++  dxmt::mutex file_mutex_;  // taken before mutex_
++
++  dxmt::mutex mutex_;
++  std::unordered_set<Sha1Digest> known_;
++  std::vector<Record> pending_;
++};
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index f0a61f774aa24ea5276d4323f179142d9db1119b..a74746ddb0b31b2938d547ed549c4008fa7b8f53 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -791,12 +791,21 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
+   return S_OK;
+ };
+ 
++template <>
++IMTLD3D11BlendState *
++StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::GetStateObject(const D3D11_BLEND_DESC1 &desc) {
++  std::lock_guard<dxmt::mutex> lock(mutex_cache);
++  auto &state = cache[desc];
++  if (!state)
++    state = std::make_unique<MTLD3D11BlendState>(device, desc);
++  return state.get();
++}
++
+ template <>
+ HRESULT
+ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
+     const D3D11_BLEND_DESC1 *pBlendStateDesc,
+     IMTLD3D11BlendState **ppBlendState) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+   InitReturnPtr(ppBlendState);
+ 
+   if (!pBlendStateDesc)
+@@ -819,16 +828,7 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
+   desc_normalized.IndependentBlendEnable =
+       bool(desc_normalized.IndependentBlendEnable);
+ 
+-  if (cache.contains(desc_normalized)) {
+-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+-    return S_OK;
+-  }
+-
+-  cache.emplace(desc_normalized,
+-                std::make_unique<MTLD3D11BlendState>(device, desc_normalized));
+-  cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+-
+-  return S_OK;
++  return GetStateObject(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+ }
+ 
+ } // namespace dxmt
+diff --git a/src/d3d11/d3d11_state_object.hpp b/src/d3d11/d3d11_state_object.hpp
+index f7c260e5ed3db61096cd3b4e939f700d719aab2c..418c150f217fdb12d550fbcfc982cdb13ba17b0e 100644
+--- a/src/d3d11/d3d11_state_object.hpp
++++ b/src/d3d11/d3d11_state_object.hpp
+@@ -160,6 +160,8 @@ template <typename DESC, typename Object> class StateObjectCache {
+ public:
+   StateObjectCache(MTLD3D11Device *device) : device(device) {};
+   HRESULT CreateStateObject(const DESC *pDesc, Object **ppRet);
++  /* For DXMT itself: it lives as long as the cache, and does not keep the device alive as the object of a game does. */
++  Object *GetStateObject(const DESC &desc);
+ 
+ private:
+   MTLD3D11Device *device;
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 47238521172a52211ebe52625516e10021e6d2e0..0273c4ba1617ab61f44bdf7eda92d800878b2194 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -23,6 +23,7 @@ d3d11_src = [
+   'd3d11_pipeline_ts.cpp',
+   'd3d11_enumerable.cpp',
+   'd3d11_pipeline_cache.cpp',
++  'd3d11_pipeline_store.cpp',
+   'd3d11_context_imm.cpp',
+   'd3d11_context_def.cpp',
+   'd3d11_multithread.cpp',
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 6762d4775871a6e23f9a2842003174455849c257..ec0717a20eb9481d3b13c0056cd2b6a9dd6d4755 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "thread.hpp"
+ #include "util_win32_compat.h"
++#include <algorithm>
+ #include <atomic>
+ #include <queue>
+ #include <unordered_map>
+@@ -21,11 +22,6 @@ public:
+   task_scheduler();
+   ~task_scheduler();
+ 
+-  uint64_t
+-  get_running_threads() {
+-    return running.load(std::memory_order_relaxed);
+-  }
+-
+ private:
+   void worker_func();
+ 
+@@ -40,23 +36,23 @@ private:
+   std::vector<dxmt::thread> workers_;
+ 
+   std::atomic_bool destroyed = false;
+-  std::atomic_uint64_t running = 0;
+-  uint64_t threads;
+-  uint64_t max_threads;
+ };
+ 
+ template <typename Task> task_scheduler<Task>::task_scheduler() {
+-  max_threads = dxmt::thread::hardware_concurrency() * 2;
+-  workers_.reserve(max_threads);
+-  threads = 2;
+-
++  // All of them now: a frame can need many pipelines at once, and starting a thread takes long enough to delay that frame.
++  auto threads = std::max(2u, dxmt::thread::hardware_concurrency());
++  workers_.reserve(threads);
+   for (unsigned i = 0; i < threads; i++) {
+     workers_.emplace_back([this]() { worker_func(); });
+   }
+ }
+ 
+ template <typename Task> task_scheduler<Task>::~task_scheduler() {
+-  destroyed.store(true);
++  {
++    // without the mutex, a worker that is about to wait would miss it
++    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++    destroyed.store(true);
++  }
+   worker_cond_.notify_all();
+ 
+   for (auto &worker : workers_) {
+@@ -94,7 +90,6 @@ task_scheduler<Task>::worker_func() {
+         break;
+       }
+     }
+-    running.fetch_add(1, std::memory_order_relaxed);
+     while (true) {
+       Task continuation = task_trait.run_task(task);
+       if (continuation == task) {
+@@ -125,7 +120,6 @@ task_scheduler<Task>::worker_func() {
+       }
+       break;
+     }
+-    running.fetch_sub(1, std::memory_order_relaxed);
+   }
+ };
+ 
+@@ -134,12 +128,6 @@ void
+ task_scheduler<Task>::submit(Task task) {
+   std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+   task_queue_.push(task);
+-
+-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+-    workers_.emplace_back([this]() { worker_func(); });
+-    threads++;
+-  }
+-
+   worker_cond_.notify_one();
+ }
+ 

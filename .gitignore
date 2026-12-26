@@ -1,5 +1,6 @@
 .DS_Store
 .build/
+/build/
 runtime/src/
 runtime/build/
 runtime/deps/
@@ -10,3 +11,18 @@ lab/dx12-probe/probe.exe
 lab/sync-probe/probe.exe
 lab/load-probe/probe.exe
 lab/results/
+lab/d3d9-probe/*.exe
+lab/vulkan-probe/*.exe
+lab/vulkan-probe/*.h
+lab/dx12-tests/tests.exe
+lab/hitch-probe/probe.exe
+lab/latency-probe/probe.exe
+lab/video-texture-probe/probe.exe
+lab/controller-probe/*.exe
+lab/controller-probe/pad.dylib
+lab/input-probe/probe.exe
+lab/input-probe/inject
+lab/media-probe/*.exe
+lab/wait-probe/probe.exe
+lab/wow64-probe/probe.exe
+lab/metalfx-probe/*.exe

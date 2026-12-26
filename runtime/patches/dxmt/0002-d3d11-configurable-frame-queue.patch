@@ -1,5 +1,5 @@
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 15118d9..cd49560 100644
+index 15118d91f6bff1f2fdcd617a0896d4cd9bda8625..cd49560afb6ce1b901a7b8176075792e0717a36a 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -1,4 +1,5 @@

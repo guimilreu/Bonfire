@@ -1,0 +1,161 @@
+d3d12: configurable frame queue
+
+d3d12.maxFrameLatency (0 = what the game asks for, 1 to 16) and d3d12.waitForDrawable are to d3d12 what patches 0002 and
+0004 are to d3d11. A swap chain without a waitable object now queues at most three frames, as Windows does. The calls of
+IDXGISwapChain that aborted answer.
+
+Local to Bonfire and written with an AI model. The upstream project does not accept such work (AGENTS.md), so do not
+send it there.
+
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 021bcfec68a2a5a9916db6e570980322aba5e262..d0c68f8a2692828c67329b6e14491ca65e5ddd7f 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -35,6 +35,11 @@ This value is 1 by default.
+ */
+ constexpr size_t kSwapchainLatency = 1;
+ 
++/**
++The number of frames that a game can have queued without asking for a waitable object, as in Windows.
++*/
++constexpr UINT kDefaultFrameLatency = 3;
++
+ /**
+ TODO: some implementations can be shared with d3d11 swapchain
+ */
+@@ -135,7 +140,9 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   D3D12_RESOURCE_DESC backbuffer_desc_;
+   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
+   HANDLE present_semaphore_;
+-  std::unique_ptr<CpuFence> frame_latency_fence_;
++  HANDLE throttle_semaphore_ = nullptr;
++  DXGI_RGBA background_color_ = {};
++  uint32_t max_frame_latency_ = 0; // zero: as many as the game wants
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+@@ -185,9 +192,14 @@ public:
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+ 
+-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+-      frame_latency_fence_ = std::make_unique<CpuFence>();
++    bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++    max_frame_latency_ = std::clamp(Config::getInstance().getOption<int>("d3d12.maxFrameLatency", 0), 0, 16);
++    if (max_frame_latency_ || !waitable) {
++      auto count = max_frame_latency_ ? max_frame_latency_ : kDefaultFrameLatency;
++      throttle_semaphore_ = CreateSemaphore(nullptr, count, count, nullptr);
+     }
++    if (Config::getInstance().getOption<bool>("d3d12.waitForDrawable", false))
++      presenter->enableDrawablePrefetch();
+ 
+     if (desc_.Width == 0 || desc_.Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+@@ -232,6 +244,8 @@ public:
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
++    if (throttle_semaphore_)
++      CloseHandle(throttle_semaphore_);
+   };
+ 
+   HRESULT
+@@ -726,10 +740,18 @@ public:
+     );
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
++    hr = queue_->Present(
++        this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, throttle_semaphore_, vsync_duration
++    );
+ 
+     presentation_count_ += 1;
+ 
++    // Wait here, before the game reads the input for its next frame, and not at the start of its next Present().
++    if (throttle_semaphore_)
++      WaitForSingleObject(throttle_semaphore_, INFINITE);
++    presenter->prefetchDrawable();
++    presenter->waitForDrawable();
++
+     return hr;
+   };
+ 
+@@ -741,42 +763,58 @@ public:
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
+-    IMPLEMENT_ME;
++    if (!ppRestrictToOutput)
++      return E_INVALIDARG;
++    *ppRestrictToOutput = nullptr;
++    return S_OK;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetBackgroundColor(const DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    if (!pColor)
++      return E_INVALIDARG;
++    // It would only show around a back buffer that does not fill the window, and here it always does.
++    background_color_ = *pColor;
++    return S_OK;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetBackgroundColor(DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    if (!pColor)
++      return E_INVALIDARG;
++    *pColor = background_color_;
++    return S_OK;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetRotation(DXGI_MODE_ROTATION Rotation) final {
+-    IMPLEMENT_ME;
++    return Rotation == DXGI_MODE_ROTATION_IDENTITY ? S_OK : DXGI_ERROR_INVALID_CALL;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
+-    IMPLEMENT_ME;
++    if (!pRotation)
++      return E_INVALIDARG;
++    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetSourceSize(UINT width, UINT height) override {
+-    IMPLEMENT_ME
+-    return S_OK;
++    // Only the whole back buffer can be presented.
++    return width == desc_.Width && height == desc_.Height ? S_OK : E_INVALIDARG;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetSourceSize(UINT *width, UINT *height) override {
+-    IMPLEMENT_ME
++    if (!width || !height)
++      return E_INVALIDARG;
++    *width = desc_.Width;
++    *height = desc_.Height;
+     return S_OK;
+   };
+ 
+@@ -785,8 +823,9 @@ public:
+     if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+       return E_INVALIDARG;
+     }
+-    if (max_latency > frame_latency) {
+-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
++    auto allowed = [this](uint32_t latency) { return max_frame_latency_ ? std::min(latency, max_frame_latency_) : latency; };
++    if (allowed(max_latency) > allowed(frame_latency)) {
++      ReleaseSemaphore(present_semaphore_, allowed(max_latency) - allowed(frame_latency), nullptr);
+     }
+     frame_latency = max_latency;
+ 

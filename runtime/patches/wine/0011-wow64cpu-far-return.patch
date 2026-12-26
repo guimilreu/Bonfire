@@ -1,0 +1,88 @@
+diff --git a/dlls/wow64cpu/cpu.c b/dlls/wow64cpu/cpu.c
+--- a/dlls/wow64cpu/cpu.c
++++ b/dlls/wow64cpu/cpu.c
+@@ -31,14 +31,16 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wow);
+ 
++/* The code changes between 32-bit and 64-bit mode with far returns, here and below: under Rosetta, a far jump
++ * through memory sometimes arrives without changing the mode, and the program crashes there. */
+ #pragma pack(push,1)
+ struct thunk_32to64
+ {
+-    BYTE  ljmp;   /* jump far, absolute indirect */
+-    BYTE  modrm;  /* address=disp32, opcode=5 */
+-    DWORD op;
++    BYTE  push_cs;    /* push imm32 */
++    DWORD cs;
++    BYTE  push_addr;  /* push imm32 */
+     DWORD addr;
+-    WORD  cs;
++    BYTE  lret;
+ };
+ struct thunk_opcodes
+ {
+@@ -205,13 +207,14 @@
+                    "movl 0xb4(%r13),%ebp\n\t"   /* context->Ebp */
+                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
+                    "jc .Lsyscall_32to64_return\n\t"
+-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
+-                   "movl %edx,(%rsp)\n\t"
+-                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
+-                   "movl %edx,4(%rsp)\n\t"
+                    "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
++                   "leal -8(%r14),%r14d\n\t"
++                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
++                   "movl %edx,(%r14)\n\t"
++                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
++                   "movl %edx,4(%r14)\n\t"
+                    "xchgq %r14,%rsp\n\t"
+-                   "ljmp *(%r14)\n"
++                   "lret\n"
+                    ".Lsyscall_32to64_return:\n\t"
+                    "movq %rsp,%r14\n\t"
+                    "movl 0xa8(%r13),%edx\n\t"   /* context->Edx */
+@@ -265,13 +268,14 @@
+                    "movl %eax,0xb0(%r13)\n\t"   /* context->Eax */
+                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
+                    "jc .Lsyscall_32to64_return\n\t"
+-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
+-                   "movl %edx,(%rsp)\n\t"
+-                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
+-                   "movl %edx,4(%rsp)\n\t"
+                    "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
++                   "leal -8(%r14),%r14d\n\t"
++                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
++                   "movl %edx,(%r14)\n\t"
++                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
++                   "movl %edx,4(%r14)\n\t"
+                    "xchgq %r14,%rsp\n\t"
+-                   "ljmp *(%r14)" )
++                   "lret" )
+ 
+ 
+ /**********************************************************************
+@@ -336,18 +340,12 @@
+     cs32_sel = context_i386.SegCs;
+     ss32_sel = context_i386.SegSs;
+ 
+-    thunk->syscall_thunk.ljmp  = 0xff;
+-    thunk->syscall_thunk.modrm = 0x2d;
+-    thunk->syscall_thunk.op    = PtrToUlong( &thunk->syscall_thunk.addr );
+-    thunk->syscall_thunk.addr  = PtrToUlong( syscall_32to64 );
+-    thunk->syscall_thunk.cs    = cs64_sel;
++    *thunk = (struct thunk_opcodes)
++    {
++        { 0x68, cs64_sel, 0x68, PtrToUlong( syscall_32to64 ), 0xcb },
++        { 0x68, cs64_sel, 0x68, PtrToUlong( unix_call_32to64 ), 0xcb },
++    };
+ 
+-    thunk->unix_thunk.ljmp  = 0xff;
+-    thunk->unix_thunk.modrm = 0x2d;
+-    thunk->unix_thunk.op    = PtrToUlong( &thunk->unix_thunk.addr );
+-    thunk->unix_thunk.addr  = PtrToUlong( unix_call_32to64 );
+-    thunk->unix_thunk.cs    = cs64_sel;
+-
+     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&thunk, &size, PAGE_EXECUTE_READ, &old_prot );
+     return STATUS_SUCCESS;
+ }

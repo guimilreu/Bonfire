@@ -1,0 +1,135 @@
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 3377d0f7..fdc9e752 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -44,7 +44,7 @@ namespace dxvk {
+       ? this->customVendorId
+       : (adapter != nullptr ? adapter->deviceProperties().vendorID : 0);
+ 
+-    this->maxFrameLatency               = config.getOption<int32_t>     ("d3d9.maxFrameLatency",               0);
++    this->maxFrameLatency               = config.getOption<int32_t>     ("d3d9.maxFrameLatency",               1);
+     this->maxFrameRate                  = config.getOption<int32_t>     ("dxvk.maxFrameRate",
+                                           config.getOption<int32_t>     ("d3d9.maxFrameRate",                  0));
+     this->presentInterval               = config.getOption<int32_t>     ("d3d9.presentInterval",               -1);
+@@ -54,7 +54,8 @@ namespace dxvk {
+     this->strictConstantCopies          = config.getOption<bool>        ("d3d9.strictConstantCopies",          false);
+     this->strictPow                     = config.getOption<bool>        ("d3d9.strictPow",                     true);
+     this->lenientClear                  = config.getOption<bool>        ("d3d9.lenientClear",                  false);
+-    this->numBackBuffers                = config.getOption<int32_t>     ("d3d9.numBackBuffers",                0);
++    this->numBackBuffers                = config.getOption<int32_t>     ("d3d9.numBackBuffers",                2);
++    this->waitForDrawable               = config.getOption<bool>        ("d3d9.waitForDrawable",               true);
+     this->noExplicitFrontBuffer         = config.getOption<bool>        ("d3d9.noExplicitFrontBuffer",         false);
+     this->deferSurfaceCreation          = config.getOption<bool>        ("d3d9.deferSurfaceCreation",          false);
+     this->samplerAnisotropy             = config.getOption<int32_t>     ("d3d9.samplerAnisotropy",             -1);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index 194e5130..a7c1f708 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -70,6 +70,9 @@ namespace dxvk {
+     /// Overrides buffer count in present parameters.
+     int32_t numBackBuffers;
+ 
++    /// With vsync, hold Present until the frame has its drawable
++    bool waitForDrawable;
++
+     /// Don't create an explicit front buffer in our own swapchain. The Vulkan swapchain is unaffected.
+     /// Some games don't handle front/backbuffer flipping very well because they don't always redraw
+     /// each frame completely, and rely on old pixel data from the previous frame to still be there.
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 792cc02f..53bbad10 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -909,6 +909,11 @@ namespace dxvk {
+       SubmitPresent(sync, i);
+     }
+ 
++    // MoltenVK takes the drawable while it submits the frame. Without this wait the
++    // game starts the next frame while this one is still in the queue for a drawable.
++    if (m_vsync && m_parent->GetOptions()->waitForDrawable)
++      SynchronizePresent();
++
+     SyncFrameLatency();
+ 
+     // Rotate swap chain buffers so that the back
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 63a4eccb..14675602 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -813,7 +813,7 @@ namespace dxvk {
+     const DxvkDeviceFeatures&           features,
+           small_vector<const char*, 8>& result) {
+     if (!features.extCustomBorderColor.customBorderColorWithoutFormat)
+-      result.push_back("Custom border colors not supported, using transparent black");
++      result.push_back("Custom border colors not supported, using the closest of three");
+ 
+     if (!features.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor)
+       result.push_back("Vertex attribute divisors not supported, using a divisor of 1");
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 66abb74f..98ea19cf 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -16,7 +16,7 @@ namespace dxvk {
+     lowerSinCos           = config.getOption<Tristate>("dxvk.lowerSinCos",            Tristate::Auto);
+     auto budget = config.getOption<int32_t>("dxvk.maxMemoryBudget", 0);
+     maxMemoryBudget = VkDeviceSize(std::max(budget, 0)) << 20u;
+-    shaderCompilationMethod = config.getOption<std::string>("dxvk.shaderCompilationMethod", "dyasync");
++    shaderCompilationMethod = config.getOption<std::string>("dxvk.shaderCompilationMethod", "none");
+     framePace        = config.getOption<std::string>("dxvk.framePace", "");
+     lowLatencyOffset  = config.getOption<int32_t>     ("dxvk.lowLatencyOffset", 0);
+     numShaderCompilerThreads = config.getOption<int32_t>("dxvk.numShaderCompilerThreads", 0);
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index 677da21d..13b88dd7 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -43,7 +43,7 @@ namespace dxvk {
+         env::getEnvVar("DXVK_SHADER_COMPILATION_METHOD"),
+         method_from_name(
+           device->config().shaderCompilationMethod,
+-          DxvkShaderCompileMethod::Dyasync));
++          DxvkShaderCompileMethod::None));
+     }
+ 
+     bool is_state_cache_enabled(const DxvkDevice* device) {
+diff --git a/src/dxvk/dxvk_sampler.cpp b/src/dxvk/dxvk_sampler.cpp
+index 102e9d5b..daae625f 100644
+--- a/src/dxvk/dxvk_sampler.cpp
++++ b/src/dxvk/dxvk_sampler.cpp
+@@ -74,8 +74,15 @@ namespace dxvk {
+     }
+ 
+     if (!device->features().extCustomBorderColor.customBorderColorWithoutFormat) {
+-      // Reported once at device creation rather than per sampler
+-      return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++      // Metal only has these three, so use the closest one
++      const auto& c = info.borderColor.float32;
++
++      if (c[3] < 0.5f)
++        return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++
++      return c[0] + c[1] + c[2] < 1.5f
++        ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
++        : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+     }
+ 
+     return VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+diff --git a/src/vulkan/vulkan_presenter.cpp b/src/vulkan/vulkan_presenter.cpp
+index 57c1737a..61bdb4b4 100644
+--- a/src/vulkan/vulkan_presenter.cpp
++++ b/src/vulkan/vulkan_presenter.cpp
+@@ -427,13 +427,9 @@ namespace dxvk::vk {
+     const VkSurfaceCapabilitiesKHR& caps,
+           VkPresentModeKHR          presentMode,
+           uint32_t                  desired) {
+-    uint32_t count = caps.minImageCount;
+-
+-    if (presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
+-      count = caps.minImageCount + 1;
+-
+-    if (count < desired)
+-      count = desired;
++    // No image on top of the desired ones: with vsync each one
++    // is one more refresh between the game and the screen.
++    uint32_t count = std::max(caps.minImageCount, desired);
+ 
+     if (count > caps.maxImageCount && caps.maxImageCount != 0)
+       count = caps.maxImageCount;

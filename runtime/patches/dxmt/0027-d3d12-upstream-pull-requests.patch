@@ -1,0 +1,40 @@
+d3d12: two fixes from open upstream pull requests
+
+From https://github.com/3Shain/dxmt, by their authors: 43c393d (pull request 277) and 1fc6ced (pull request 271, a leak
+of the swap chain). Drop each one when the base has it.
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 997edfd1545217ff28f2f2aad75786372ae1434c..5bf8d955dcb1a06fca5c108ba352f5b1d679f2f4 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -377,6 +377,15 @@ public:
+       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
+       return S_OK;
+     }
++    case D3D12_FEATURE_D3D12_OPTIONS5: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
++      out->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
++      out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
++      out->SRVOnlyTiledResourceTier3 = FALSE;
++      return S_OK;
++    }
+     case D3D12_FEATURE_D3D12_OPTIONS7: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7))
+         return E_INVALIDARG;
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index d0c68f8a2692828c67329b6e14491ca65e5ddd7f..c863835570ba80e08b134544c4ef88823df3f10f 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -924,7 +924,9 @@ CreateSwapChain(
+     const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+     IDXGISwapChain1 **ppSwapChain
+ ) {
+-  auto swapchain = Com(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc));
++  auto swapchain = Com<MTLD3D12SwapChain>::transfer(
++      new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc)
++  );
+   HRESULT hr = swapchain->ResizeBuffersBase(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, 0);
+   if (FAILED(hr))
+     return hr;

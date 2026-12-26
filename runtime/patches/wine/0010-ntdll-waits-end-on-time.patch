@@ -1,0 +1,146 @@
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -690,4 +690,15 @@
+ 
+ #endif  /* defined(__i386__) || defined(__x86_64__) */
+ 
++#ifdef __APPLE__
++/* To group wakeups, macOS ends a timed wait on an address late: by an eighth or a quarter of its length,
++ * depending on the state of the system, up to 2 ms. Asking for that much less makes it end on time or before;
++ * every caller has to check the clock and wait again for the rest, whose own delay is too short to matter. */
++static inline ULONGLONG timeout_without_slack( ULONGLONG ns )
++{
++    if (ns < 50000) return ns;
++    return ns - min( ns / 5, 2000000 );
++}
++#endif
++
+ #endif /* __NTDLL_UNIX_PRIVATE_H */
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2520,13 +2520,27 @@
+ 
+         for (;;)
+         {
++#ifdef __APPLE__
++            static const LONG never_changes;
++            struct timespec ts;
++            ULONGLONG ns;
++#else
+             struct timeval tv;
++#endif
+             NtQuerySystemTime( &now );
+             diff = (when - now.QuadPart + 9) / 10;
+             if (diff <= 0) break;
++#ifdef __APPLE__
++            /* select() ends up to 4 ms late; futex_wait() is off by less, and the loop makes up for it */
++            ns = timeout_without_slack( diff * 1000 );
++            ts.tv_sec  = ns / 1000000000;
++            ts.tv_nsec = ns % 1000000000;
++            futex_wait( &never_changes, 0, &ts );
++#else
+             tv.tv_sec  = diff / 1000000;
+             tv.tv_usec = diff % 1000000;
+             if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
++#endif
+         }
+     }
+     return STATUS_SUCCESS;
+@@ -3678,9 +3692,16 @@
+                 LONGLONG timeleft = update_timeout( end );
+                 struct timespec timespec;
+ 
++#ifdef __APPLE__
++                if (!timeleft) return InterlockedExchange( futex, 0 ) ? STATUS_ALERTED : STATUS_TIMEOUT;
++                timeleft = timeout_without_slack( timeleft * 100 ) / 100;
++#endif
+                 timespec.tv_sec = timeleft / (ULONGLONG)TICKSPERSEC;
+                 timespec.tv_nsec = (timeleft % TICKSPERSEC) * 100;
+                 ret = futex_wait( futex, 0, &timespec );
++#ifdef __APPLE__
++                if (ret == -1 && errno == ETIMEDOUT) continue;
++#endif
+             }
+             else
+                 ret = futex_wait( futex, 0, NULL );
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -321,11 +321,8 @@
+             ns_timeleft = update_timeout( *end ) * 100;
+             if (!ns_timeleft) return STATUS_TIMEOUT;
+         }
+-        ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
+-    } while (ret == -EINTR || ret == -EFAULT);
+-
+-    if (ret == -ETIMEDOUT)
+-        return STATUS_TIMEOUT;
++        ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, timeout_without_slack( ns_timeleft ) );
++    } while (ret == -EINTR || ret == -EFAULT || ret == -ETIMEDOUT);
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -395,15 +392,13 @@
+                 return STATUS_TIMEOUT;
+             }
+         }
+-        ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, addr, 1, ns_timeleft );
++        ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, addr, 1, timeout_without_slack( ns_timeleft ) );
+         val = __atomic_load_n( addr, __ATOMIC_ACQUIRE );
+         if (!val)
+             break;
+-    } while (ret == -EINTR || ret == -EFAULT);
++    } while (ret == -EINTR || ret == -EFAULT || ret == -ETIMEDOUT);
+ 
+     server_remove_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
+-
+-    if (ret == -ETIMEDOUT) return STATUS_TIMEOUT;
+ 
+     return STATUS_SUCCESS;
+ }
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -704,6 +704,18 @@
+         if (!active_users) break;  /* last user removed by a timeout */
+         if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
+ 
++#ifdef __APPLE__
++        /* the timeout of kevent() ends up to 4 ms late to group wakeups; a critical timer does not */
++        if (timeout != -1)
++        {
++            struct kevent timer;
++
++            EV_SET( &timer, 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
++                    ts.tv_sec * 1000000000ll + ts.tv_nsec, NULL );
++            ret = kevent( kqueue_fd, &timer, 1, events, ARRAY_SIZE( events ), NULL );
++        }
++        else
++#endif
+         ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+ 
+         set_current_time();
+@@ -712,11 +724,13 @@
+         for (i = 0; i < ret; i++)
+         {
+             long user = (long)events[i].udata;
++            if (events[i].filter == EVFILT_TIMER) continue;
+             pollfd[user].revents = 0;
+         }
+         for (i = 0; i < ret; i++)
+         {
+             long user = (long)events[i].udata;
++            if (events[i].filter == EVFILT_TIMER) continue;
+             if (events[i].filter == EVFILT_READ) pollfd[user].revents |= POLLIN;
+             else if (events[i].filter == EVFILT_WRITE) pollfd[user].revents |= POLLOUT;
+             if (events[i].flags & EV_EOF) pollfd[user].revents |= POLLHUP;
+@@ -727,6 +741,7 @@
+         for (i = 0; i < ret; i++)
+         {
+             long user = (long)events[i].udata;
++            if (events[i].filter == EVFILT_TIMER) continue;
+             if (pollfd[user].revents) fd_poll_event( poll_users[user], pollfd[user].revents );
+             pollfd[user].revents = 0;
+         }

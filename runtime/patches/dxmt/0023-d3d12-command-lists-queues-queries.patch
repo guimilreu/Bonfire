@@ -1,0 +1,1673 @@
+d3d12: command lists, queues, fences and queries
+
+Implements what games call and what aborted or did nothing: render passes, typed copies and resolves, timestamps,
+WriteBufferImmediate, command allocators that grow, fences signalled out of order by two queues. Clears join the render
+pass that follows them. Unordered access barriers end a render pass.
+Declares what 0024 to 0026 define: 0023 to 0026 only build together.
+
+Local to Bonfire and written with an AI model. The upstream project does not accept such work (AGENTS.md), so do not
+send it there.
+
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 69c319ba38fea89d39756446a87baa373388b292..fb6a6508456c47dd4230ba9cb217c92d9a001d44 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_command_allocator.hpp"
+ #include "com/com_pointer.hpp"
++#include "wsi_platform.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -58,23 +59,10 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+ 
+-  if (!gpu_heap_)
+-    gpu_heap_ = malloc(kGPUHeapSize);
+-  if (!gpu_heap_)
+-    return E_OUTOFMEMORY;
+-  gpu_heap_offset_ = 0;
+-
+-  WMTBufferInfo buffer_info;
+-  buffer_info.memory.set(gpu_heap_);
+-  buffer_info.length = kGPUHeapSize;
+-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+-  gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+-
+-  if (!gpu_heap_buffer_) {
++  if (!SelectGPUHeapChunk(0, 0)) {
+     ERR("CommandAllocator: failed to allocate gpu buffer");
+-    return E_FAIL;
++    return E_OUTOFMEMORY;
+   }
+-  gpu_heap_buffer_address_ = buffer_info.gpu_address;
+ 
+   encoder_current = nullptr;
+   encoder_last = nullptr;
+@@ -87,6 +75,47 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+   return S_OK;
+ }
+ 
++MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
++  ReleaseEncoders();
++  free(cpu_heap_);
++  for (auto &chunk : gpu_heap_chunks_) {
++    device_->UnregisterResidency(chunk.buffer);
++    chunk.buffer = {};
++    wsi::aligned_free(chunk.memory);
++  }
++}
++
++bool
++MTLD3D12CommandAllocatorImpl::SelectGPUHeapChunk(size_t Index, size_t Length) {
++  while (Index < gpu_heap_chunks_.size() && gpu_heap_chunks_[Index].size < Length)
++    Index++;
++  if (Index == gpu_heap_chunks_.size()) {
++    GPUHeapChunk chunk;
++    chunk.size = align(std::max<size_t>(Length, kGPUHeapChunkSize), DXMT_PAGE_SIZE);
++    chunk.memory = wsi::aligned_malloc(chunk.size, DXMT_PAGE_SIZE);
++    if (!chunk.memory)
++      return false;
++    WMTBufferInfo buffer_info;
++    buffer_info.memory.set(chunk.memory);
++    buffer_info.length = chunk.size;
++    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
++    chunk.buffer = device_->GetMTLDevice().newBuffer(buffer_info);
++    if (!chunk.buffer) {
++      wsi::aligned_free(chunk.memory);
++      return false;
++    }
++    chunk.address = buffer_info.gpu_address;
++    // Indirect commands reach the heap by its address alone.
++    device_->RegisterResidency(chunk.buffer);
++    gpu_heap_chunks_.push_back(std::move(chunk));
++  }
++  gpu_heap_chunk_ = Index;
++  gpu_heap_buffer_ = gpu_heap_chunks_[Index].buffer;
++  gpu_heap_buffer_address_ = gpu_heap_chunks_[Index].address;
++  gpu_heap_offset_ = 0;
++  return true;
++}
++
+ HRESULT
+ STDMETHODCALLTYPE
+ MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
+@@ -113,9 +142,17 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+   if (encoder_last)
+     return E_FAIL;
+ 
++  ReleaseEncoders();
++
++  return Initialize();
++};
++
++void
++MTLD3D12CommandAllocatorImpl::ReleaseEncoders() {
+   for (auto &encoder_list : encoder_lists_) {
+     EncoderData *next = encoder_list.next;
+     while (next) {
++      EncoderData *following = next->next;
+       switch (next->type) {
+       case EncoderType::Null:
+         break;
+@@ -137,8 +174,11 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+       case EncoderType::OcclusionQueryResolve:
+         reinterpret_cast<OcclusionQueryResolveEncoderData *>(next)->~OcclusionQueryResolveEncoderData();
+         break;
++      case EncoderType::Timestamp:
++      case EncoderType::TimestampResolve:
++        break;
+       }
+-      next = next->next;
++      next = following;
+     }
+   }
+   encoder_lists_.clear();
+@@ -146,9 +186,7 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+   for (auto ptr : spilled_cpu_heap_)
+     free(ptr);
+   spilled_cpu_heap_.clear();
+-
+-  return Initialize();
+-};
++}
+ 
+ IndirectComputeCommandData *
+ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 8f92a670ae8822b982c31d370176f9909d8cb46b..bc3dcafeeed267ccb7cae56930f7d8ca45763dfd 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -25,7 +25,7 @@
+ namespace dxmt {
+ 
+ constexpr auto kCPUHeapSize = 0x400000u;
+-constexpr auto kGPUHeapSize = 0x400000u;
++constexpr auto kGPUHeapChunkSize = 0x400000u;
+ 
+ inline std::size_t
+ align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
+@@ -90,10 +90,20 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   void *cpu_heap_ = nullptr;
+   size_t cpu_heap_offset_;
+ 
+-  WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
+-  void *gpu_heap_ = nullptr;
+-  size_t gpu_heap_offset_;
+-  uint64_t gpu_heap_buffer_address_;
++  struct GPUHeapChunk {
++    void *memory;
++    WMT::Reference<WMT::Buffer> buffer;
++    uint64_t address;
++    size_t size;
++  };
++
++  std::vector<GPUHeapChunk> gpu_heap_chunks_;
++  size_t gpu_heap_chunk_ = 0;
++
++  // The chunk in use. An allocation can move on to the next one, so whoever allocates twice has to read them in between.
++  WMT::Buffer gpu_heap_buffer_;
++  uint64_t gpu_heap_buffer_address_ = 0;
++  size_t gpu_heap_offset_ = 0;
+ 
+   EncoderData *encoder_last;
+   EncoderData *encoder_current;
+@@ -112,17 +122,17 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+ public:
+   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
+ 
+-  ~MTLD3D12CommandAllocatorImpl() {
+-    free(cpu_heap_);
+-    cpu_heap_ = nullptr;
+-    gpu_heap_buffer_ = {};
+-    free(gpu_heap_);
+-    gpu_heap_ = nullptr;
+-  }
++  ~MTLD3D12CommandAllocatorImpl();
+ 
+   HRESULT
+   Initialize();
+ 
++  void
++  ReleaseEncoders();
++
++  bool
++  SelectGPUHeapChunk(size_t Index, size_t Length);
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject);
+@@ -250,9 +260,15 @@ public:
+       return {nullptr, 0};
+     std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
+     auto aligned = gpu_heap_offset_ + adjustment;
++    if (unlikely(aligned + Length > gpu_heap_chunks_[gpu_heap_chunk_].size)) {
++      if (!SelectGPUHeapChunk(gpu_heap_chunk_ + 1, Length)) {
++        ERR("CommandAllocator: out of memory");
++        abort();
++      }
++      aligned = 0;
++    }
+     gpu_heap_offset_ = aligned + Length;
+-    assert(gpu_heap_offset_ < kGPUHeapSize);
+-    return {ptr_add(gpu_heap_, aligned), aligned};
++    return {ptr_add(gpu_heap_chunks_[gpu_heap_chunk_].memory, aligned), aligned};
+   }
+ 
+   std::tuple<WMT::Buffer, uint64_t>
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index f7358976c15ea7c401bcea728ed6432015b5f2fd..e8b58293057b5bd659035a354df828adaae9e35d 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -24,6 +24,8 @@
+ 
+ namespace dxmt {
+ 
++class MTLD3D12QueryHeap;
++
+ enum class EncoderType {
+   Null,
+   Clear,
+@@ -32,6 +34,8 @@ enum class EncoderType {
+   Compute,
+   Resolve,
+   OcclusionQueryResolve,
++  Timestamp,
++  TimestampResolve,
+ };
+ 
+ struct EncoderData {
+@@ -50,6 +54,7 @@ struct ClearEncoderData : EncoderData {
+   unsigned width = 0;
+   unsigned height = 0;
+   unsigned depth_plane = 0;
++  bool merged = false; // the render pass after it starts with this clear
+ 
+   ClearEncoderData() {
+     type = EncoderType::Clear;
+@@ -165,4 +170,24 @@ struct OcclusionQueryResolveEncoderData : EncoderData {
+   }
+ };
+ 
++struct TimestampEncoderData : EncoderData {
++  MTLD3D12QueryHeap *heap;
++  uint32_t index;
++
++  TimestampEncoderData() {
++    type = EncoderType::Timestamp;
++  }
++};
++
++struct TimestampResolveEncoderData : EncoderData {
++  MTLD3D12QueryHeap *heap;
++  uint32_t index;
++  uint32_t count;
++  uint64_t *destination;
++
++  TimestampResolveEncoderData() {
++    type = EncoderType::TimestampResolve;
++  }
++};
++
+ }; // namespace dxmt
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 5d32bf51cdbad16a059165e0915b7a4f43154c6b..18c510bcf7fbd6f49e3987be2b661b795251fc44 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -21,6 +21,7 @@
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_occlusion_query.hpp"
++#include <functional>
+ 
+ namespace dxmt {
+ 
+@@ -39,6 +40,9 @@ enum class DirtyState {
+   Topology,
+ };
+ 
++// A root signature has at most 64 parameters of a quadword each, and the two descriptor heaps follow them.
++constexpr size_t kMaxRootArgumentQwords = 64 + 2;
++
+ enum class DrawCallStatus {
+   Invalid,
+   Ordinary,
+@@ -196,6 +200,7 @@ get_gs_vertex_count(D3D12_PRIMITIVE_TOPOLOGY primitive) {
+ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
+ 
+   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
++  D3D12_COMMAND_LIST_TYPE type_;
+ 
+   EncoderType list_current_encoder_type_ = EncoderType::Null;
+ 
+@@ -226,22 +231,43 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+ 
+   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
+-  uint64_t rootarg_graphics_staging_[64];
++  uint64_t rootarg_graphics_staging_[kMaxRootArgumentQwords];
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+-  uint64_t rootarg_compute_staging_[64];
++  uint64_t rootarg_compute_staging_[kMaxRootArgumentQwords];
+ 
+   FLOAT blend_factor_[4];
+   UINT8 stencil_ref_;
+ 
++  small_vector<ClearEncoderData *, 8> preceding_clears_;
++
++  struct PassResolve {
++    ID3D12Resource *src;
++    ID3D12Resource *dst;
++    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS region;
++    DXGI_FORMAT format;
++    D3D12_RESOLVE_MODE mode;
++  };
++  std::vector<PassResolve> pass_resolves_;
++
++  uint64_t resource_heap_address_;
++  uint64_t sampler_heap_address_;
++
+   bool cmdlist_valid_ = true;
+ 
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+ 
+ public:
+-  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
++  // Starts out closed and without commands, as CreateCommandList1() returns it.
++  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
++      MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
++      type_(Type) {
++    entry = nullptr;
++    encoder_count = 0;
++    visibility_result_count = 0;
++  }
+ 
+   ~MTLD3D12GraphicsCommandListImpl() {}
+ 
+@@ -287,10 +313,15 @@ public:
+     index_type = {};
+     index_offset = 0;
+ 
++    resource_heap_address_ = 0;
++    sampler_heap_address_ = 0;
++
++    preceding_clears_.clear();
++
+     dirty_state_.clrAll();
+   }
+ 
+-  HRESULT
++  virtual HRESULT
+   Initialize(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialPipelineState) {
+     auto allocator = static_cast<MTLD3D12CommandAllocatorImpl *>(pAllocator);
+ 
+@@ -314,7 +345,9 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
+-        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2)) {
++        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
++        riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
++        riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -328,7 +361,7 @@ public:
+ 
+   D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE
+   GetType() {
+-    return D3D12_COMMAND_LIST_TYPE_DIRECT;
++    return type_;
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -382,7 +415,11 @@ public:
+   StartCommandListPass() {
+     if (list_current_encoder_type_ != EncoderType::Null)
+       EndCommandListPass();
++    if constexpr (!std::is_same_v<EncoderDataType, RenderEncoderData> && !std::is_same_v<EncoderDataType, ClearEncoderData>)
++      preceding_clears_.clear();
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
++    if constexpr (std::is_same_v<EncoderDataType, ClearEncoderData>)
++      preceding_clears_.push_back(encoder);
+     list_current_encoder_type_ = encoder->type;
+     if (list_current_encoder_type_ == EncoderType::Render)
+       vro_state_.beginEncoder();
+@@ -419,8 +456,53 @@ public:
+     return {offset, stride};
+   }
+ 
++  /**
++  A clear right before the render pass becomes its load action, which spares a pass that stores and loads the whole
++  target. Only whole clears of the very views that the pass draws to qualify, from the last one backwards.
++  */
++  void
++  MergeClears(RenderEncoderData *render) {
++    while (!preceding_clears_.empty()) {
++      auto clear = preceding_clears_.back();
++      auto covers = [&](TextureViewRef const &attachment, uint32_t depth_plane) {
++        return attachment && attachment.texture() == clear->attachment.texture() && depth_plane == clear->depth_plane &&
++               clear->width == render->render_target_width && clear->height == render->render_target_height &&
++               clear->array_length == render->render_target_array_length;
++      };
++      if (clear->clear_dsv) {
++        bool depth = clear->clear_dsv & 1, stencil = clear->clear_dsv & 2;
++        if ((depth && !covers(render->depth.attachment, 0)) || (stencil && !covers(render->stencil.attachment, 0)))
++          break;
++        if (depth && render->depth.load_action != WMTLoadActionClear) {
++          render->depth.load_action = WMTLoadActionClear;
++          render->depth.clear_depth = clear->depth_stencil.first;
++        }
++        if (stencil && render->stencil.load_action != WMTLoadActionClear) {
++          render->stencil.load_action = WMTLoadActionClear;
++          render->stencil.clear_stencil = clear->depth_stencil.second;
++        }
++      } else {
++        auto rt = std::find_if(render->colors.begin(), render->colors.end(), [&](auto &color) {
++          return covers(color.attachment, color.depth_plane);
++        });
++        if (rt == render->colors.end())
++          break;
++        if (rt->load_action != WMTLoadActionClear) {
++          rt->load_action = WMTLoadActionClear;
++          rt->clear_color = clear->color;
++        }
++      }
++      clear->merged = true;
++      preceding_clears_.pop_back();
++    }
++    preceding_clears_.clear();
++  }
++
+   DrawCallStatus
+   PreDraw(bool SkipResourceBinding = false) {
++    if (!pso_graphics_)
++      return DrawCallStatus::Invalid;
++
+     if (list_current_encoder_type_ != EncoderType::Render) {
+ 
+       auto render = StartCommandListPass<RenderEncoderData>();
+@@ -432,11 +514,11 @@ public:
+       for (unsigned i = 0; i < num_rtvs; i++) {
+         if (!rtvs[i].ptr)
+           continue;
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+           continue;
++        effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+@@ -447,11 +529,11 @@ public:
+         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+       }
+       while (dsv.ptr) {
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+-          continue;
++          break;
++        effective_rtvs++;
+         auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+         if (dsv_planar_flags & 1) {
+           auto &rt = render->depth;
+@@ -481,6 +563,8 @@ public:
+         render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+       }
+ 
++      MergeClears(render);
++
+       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
+       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
+       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef);
+@@ -488,9 +572,6 @@ public:
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+ 
+-    if (!pso_graphics_)
+-      return DrawCallStatus::Invalid;
+-
+     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+       dirty_state_.clr(DirtyState::Topology);
+@@ -828,7 +909,7 @@ public:
+   };
+ 
+   uint64_t
+-  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1) {
++  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const *pStaging, UINT Count = 1) {
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
+     for (unsigned i = 0; i < Count; i++)
+       memcpy(
+@@ -1123,8 +1204,33 @@ public:
+                              ? (src_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
+                              : WMTBlitOptionNone;
+       } else {
+-        // so it is buffer to buffer copy?
+-        IMPLEMENT_ME
++        auto &src = static_cast<MTLD3D12Resource *>(pSrc->pResource)->buffer;
++        if (!src)
++          return;
++
++        auto &src_footprint = pSrc->PlacedFootprint.Footprint;
++        auto &dst_footprint = pDst->PlacedFootprint.Footprint;
++        UINT block_width = dst_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
++        auto offset = [&](const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &placed, UINT x, UINT y, UINT z) {
++          auto rows = (placed.Footprint.Height + block_width - 1) / block_width;
++          return placed.Offset + (UINT64(z) * rows + y / block_width) * placed.Footprint.RowPitch +
++                 x / block_width * dst_format.BytesPerTexel;
++        };
++        auto row_size = align(src_box.right - src_box.left, block_width) / block_width * dst_format.BytesPerTexel;
++        if (src_footprint.RowPitch < row_size || dst_footprint.RowPitch < row_size)
++          return;
++        for (UINT z = src_box.front; z < src_box.back; z++) {
++          for (UINT y = src_box.top; y < src_box.bottom; y += block_width) {
++            auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++            cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
++            cmd_cp.src = src->current()->buffer();
++            cmd_cp.dst = dst->current()->buffer();
++            cmd_cp.src_offset = offset(pSrc->PlacedFootprint, src_box.left, y, z);
++            cmd_cp.dst_offset =
++                offset(pDst->PlacedFootprint, DstX, DstY + y - src_box.top, DstZ + z - src_box.front);
++            cmd_cp.copy_length = row_size;
++          }
++        }
+       }
+     }
+   };
+@@ -1155,9 +1261,21 @@ public:
+       return;
+     }
+ 
+-    // TODO: handle reinterpret copy
++    // Metal copies whole textures only between equal formats.
+     if (pDst->texture->pixelFormat() != pSrc->texture->pixelFormat()) {
+-      WARN("CopyResource: TODO: reinterpret copy");
++      MTL_DXGI_FORMAT_DESC format;
++      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), SrcDesc.Format, format)))
++        return;
++      UINT Subresources = DecomposeSubresource(SrcDesc, 0) * std::max<uint32_t>(1u, format.PlanarCount);
++      if (SrcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
++        Subresources *= SrcDesc.DepthOrArraySize;
++      for (UINT i = 0; i < Subresources; i++) {
++        D3D12_TEXTURE_COPY_LOCATION Dst{pDstResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
++        D3D12_TEXTURE_COPY_LOCATION Src{pSrcResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
++        Dst.SubresourceIndex = i;
++        Src.SubresourceIndex = i;
++        CopyTextureRegion(&Dst, 0, 0, 0, &Src, nullptr);
++      }
+       return;
+     }
+ 
+@@ -1172,7 +1290,7 @@ public:
+       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
+       D3D12_TILE_COPY_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    WARN_ONCE("CopyTiles: tiled resources are not supported");
+   };
+ 
+   void STDMETHODCALLTYPE ResolveSubresource(
+@@ -1182,20 +1300,19 @@ public:
+     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
+     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
+ 
+-    if (!pDst->texture || !pSrc->texture)
++    if (!pDst || !pSrc || !pDst->texture || !pSrc->texture)
+       return;
+ 
+     auto DstMips = pDst->texture->miplevelCount();
+     auto DstLevel = DstSubresource % DstMips;
+     auto DstSlice = DstSubresource / DstMips;
+ 
+-    auto resolve = StartCommandListPass<ResolveEncoderData>();
+-
+     MTL_DXGI_FORMAT_DESC format_desc;
+     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
+       ERR("ResolveSubresource: invalid format ", Format);
+       return;
+     }
++    auto resolve = StartCommandListPass<ResolveEncoderData>();
+     {
+       auto format = format_desc.PixelFormat;
+       TextureViewDescriptor src_desc;
+@@ -1305,14 +1422,45 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+-    // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+-    // optimization hints later)
++    // Every encoder waits for the ones before it. Only within a render pass is there something to do: it has to end for
++    // a draw to see what the one before it wrote.
++    for (UINT i = 0; i < Count && list_current_encoder_type_ == EncoderType::Render; i++) {
++      if (barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
++          barriers[i].Transition.StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
++        EndCommandListPass();
++    }
+   };
+ 
+-  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList);
++
++  void
++  StageDescriptorHeaps(MTLD3D12RootSignature *pRootSig, uint64_t *pStaging, DirtyState RootArguments) {
++    if (!pRootSig)
++      return;
++    if (~pRootSig->ResourceHeapQwordOffset) {
++      pStaging[pRootSig->ResourceHeapQwordOffset] = resource_heap_address_;
++      dirty_state_.set(RootArguments);
++    }
++    if (~pRootSig->SamplerHeapQwordOffset) {
++      pStaging[pRootSig->SamplerHeapQwordOffset] = sampler_heap_address_;
++      dirty_state_.set(RootArguments);
++    }
++  }
+ 
+-  void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+-    // no need to do anything here because because we encode the full descriptor table address in root argument
++  void STDMETHODCALLTYPE
++  SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
++    // Descriptor tables hold a full address, so only shaders that index the heaps directly need to know them.
++    for (UINT i = 0; i < HeapCount; i++) {
++      if (!Heaps[i])
++        continue;
++      auto address = Heaps[i]->GetGPUDescriptorHandleForHeapStart().ptr;
++      if (Heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
++        sampler_heap_address_ = address;
++      else
++        resource_heap_address_ = address;
++    }
++    StageDescriptorHeaps(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
++    StageDescriptorHeaps(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1321,7 +1469,7 @@ public:
+       return;
+     if (pRootSignature) {
+       rootsig_compute_ = static_cast<MTLD3D12RootSignature *>(pRootSignature);
+-      assert(rootsig_compute_->UploadQwords < std::size(rootarg_compute_staging_));
++      StageDescriptorHeaps(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
+     } else {
+       rootsig_compute_ = nullptr;
+     }
+@@ -1334,7 +1482,7 @@ public:
+       return;
+     if (pRootSignature) {
+       rootsig_graphics_ = static_cast<MTLD3D12RootSignature *>(pRootSignature);
+-      assert(rootsig_graphics_->UploadQwords < std::size(rootarg_graphics_staging_));
++      StageDescriptorHeaps(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
+     } else {
+       rootsig_graphics_ = nullptr;
+     }
+@@ -1344,7 +1492,7 @@ public:
+   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1354,7 +1502,7 @@ public:
+   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1363,7 +1511,7 @@ public:
+   void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
+     dst[DstOffset] = Data;
+@@ -1374,7 +1522,7 @@ public:
+   SetGraphicsRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
+     dst[DstOffset] = Data;
+@@ -1385,7 +1533,7 @@ public:
+   SetComputeRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
+@@ -1399,7 +1547,7 @@ public:
+   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
+@@ -1412,7 +1560,7 @@ public:
+   void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1422,7 +1570,7 @@ public:
+   SetGraphicsRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1431,7 +1579,7 @@ public:
+   void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1441,7 +1589,7 @@ public:
+   SetGraphicsRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1450,7 +1598,7 @@ public:
+   void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1460,7 +1608,7 @@ public:
+   SetGraphicsRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1493,7 +1641,8 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
+-    IMPLEMENT_ME
++    if (Views)
++      WARN_ONCE("SOSetTargets: stream output is not supported");
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1517,6 +1666,8 @@ public:
+       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
+       const D3D12_RECT *Rects
+   ) {
++    if (!DSV.ptr)
++      return;
+     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
+     auto AttachmentDesc = Heap->GetRenderTarget(Index);
+     if (!AttachmentDesc.Texture)
+@@ -1524,8 +1675,9 @@ public:
+     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+     if (!CheckedFlags)
+       return;
+-    if (Rects) {
++    if (RectCount) {
+       EndCommandListPass();
++      preceding_clears_.clear();
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
+       for (unsigned i = 0; i < RectCount; i++) {
+         auto rect = Rects[i];
+@@ -1556,12 +1708,15 @@ public:
+   ClearRenderTargetView(
+       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
+   ) {
++    if (!RTV.ptr)
++      return;
+     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
+     auto AttachmentDesc = Heap->GetRenderTarget(Index);
+     if (!AttachmentDesc.Texture)
+       return;
+-    if (Rects) {
++    if (RectCount) {
+       EndCommandListPass();
++      preceding_clears_.clear();
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
+       for (unsigned i = 0; i < RectCount; i++) {
+         auto rect = Rects[i];
+@@ -1601,6 +1756,7 @@ public:
+     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
+     D3D12_RECT full_rect;
+     EndCommandListPass();
++    preceding_clears_.clear();
+     switch (Descriptor.type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+@@ -1656,6 +1812,7 @@ public:
+     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
+     D3D12_RECT full_rect;
+     EndCommandListPass();
++    preceding_clears_.clear();
+     switch (Descriptor.type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+@@ -1736,6 +1893,16 @@ public:
+       }
+       break;
+     }
++    case D3D12_QUERY_TYPE_TIMESTAMP: {
++      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
++      if (Index >= heap->query_count)
++        return;
++      auto timestamp = StartCommandListPass<TimestampEncoderData>();
++      timestamp->heap = heap;
++      timestamp->index = Index;
++      EndCommandListPass();
++      break;
++    }
+     default: {
+       DEBUG("EndQuery ", Type);
+       break;
+@@ -1777,6 +1944,23 @@ public:
+ 
+       return;
+     }
++    if (Type == D3D12_QUERY_TYPE_TIMESTAMP) {
++      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
++      if (UINT64(StartIndex) + QueryCount > heap->query_count || !QueryCount || !pDstBuffer)
++        return;
++      void *mapped = nullptr;
++      if (FAILED(pDstBuffer->Map(0, nullptr, &mapped)) || !mapped) {
++        WARN_ONCE("ResolveQueryData: timestamps can only go to an upload or readback heap");
++        return;
++      }
++      auto resolve = StartCommandListPass<TimestampResolveEncoderData>();
++      resolve->heap = heap;
++      resolve->index = StartIndex;
++      resolve->count = QueryCount;
++      resolve->destination = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(mapped) + AlignedDstBufferOffset);
++      EndCommandListPass();
++      return;
++    }
+     DEBUG("ResolveQueryData ", Type);
+   };
+ 
+@@ -1809,11 +1993,16 @@ public:
+     encoder->info.push_back(info);
+   }
+ 
+-  void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+-    IMPLEMENT_ME
++  void STDMETHODCALLTYPE
++  SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
++    // Drawing what could have been skipped costs time, but gives the right image when it is used to cull.
++    if (pBuffer)
++      WARN_ONCE("SetPredication: ignored, everything is drawn");
+   };
+ 
+-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {
++    // TODO: no-op for now
++  };
+ 
+   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
+     // TODO: no-op for now
+@@ -1828,6 +2017,8 @@ public:
+       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
+   ) {
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
++    if (!sig || !MaxCommandCount)
++      return;
+     auto arg_buffer = static_cast<MTLD3D12Resource *>(pArgBuffer);
+     if (!arg_buffer || !arg_buffer->buffer)
+       return;
+@@ -1858,7 +2049,7 @@ public:
+     }
+     WMTPrimitiveType primitive_type;
+     uint32_t cp_count;
+-    if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
++    if (!pso_graphics_ || !to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
+     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
+                           pso_graphics_->is_geometry || pso_graphics_->is_tess;
+@@ -1906,14 +2097,18 @@ public:
+   void
+   ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
+     auto [_, IBArgOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
++    auto IBArgBuffer = allocator_->gpu_heap_buffer_;
+     cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + IBArgOffset;
+     auto [__, DrawArgOffset] = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
++    auto DrawArgBuffer = allocator_->gpu_heap_buffer_;
+     cmd->static_samplers = allocator_->gpu_heap_buffer_address_ + DrawArgOffset;
+     auto RAOffset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
++    auto RABuffer = allocator_->gpu_heap_buffer_;
+     cmd->rootsig_qwords = RAOffset;
+     cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+     cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+     auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
++    auto VBBuffer = allocator_->gpu_heap_buffer_;
+     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
+     cmd->vertex_argbuf_stride = VBStride;
+ 
+@@ -1944,35 +2139,35 @@ public:
+ 
+       auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+       cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
+-      cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
++      cmd_osvb.buffer = VBBuffer;
+       cmd_osvb.offset = VBOffsetLocal;
+       cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+ 
+       auto &cmd_osdrawarg = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+       cmd_osdrawarg.type = WMTRenderCommandSetObjectBuffer;
+-      cmd_osdrawarg.buffer = allocator_->gpu_heap_buffer_;
++      cmd_osdrawarg.buffer = IBArgBuffer;
+       cmd_osdrawarg.offset = IBArgOffsetLocal;
+       cmd_osdrawarg.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+ 
+       auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+       cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
+-      cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
++      cmd_fsargbuf.buffer = RABuffer;
+       cmd_fsargbuf.offset = RAOffsetLocal;
+       cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+       auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+       cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+-      cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
++      cmd_osargbuf.buffer = RABuffer;
+       cmd_osargbuf.offset = RAOffsetLocal;
+       cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+       auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+       cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+-      cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
++      cmd_msargbuf.buffer = RABuffer;
+       cmd_msargbuf.offset = RAOffsetLocal;
+       cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+ 
+       auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+       cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+-      cmd_mesh.indirect_args_buffer = allocator_->gpu_heap_buffer_;
++      cmd_mesh.indirect_args_buffer = DrawArgBuffer;
+       cmd_mesh.indirect_args_offset = DrawArgOffset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
+       if (pso_graphics_->is_geometry) {
+         auto [vertex_per_warp, _] = get_gs_vertex_count(topology_);
+@@ -1996,7 +2191,7 @@ public:
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
+       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
+   ) {
+-    IMPLEMENT_ME
++    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT));
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2004,7 +2199,7 @@ public:
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
+       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
+   ) {
+-    IMPLEMENT_ME
++    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT64));
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2014,7 +2209,8 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+-    IMPLEMENT_ME
++    if (NumPixels)
++      WARN_ONCE("SetSamplePositions: programmable sample positions are not supported");
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2022,12 +2218,20 @@ public:
+       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
+   ) {
+-    IMPLEMENT_ME
++    auto Extent = GetResourceExtent(pSrcResource->GetDesc(), 0);
++    bool whole = !DstX && !DstY &&
++                 (!pSrcRect || (pSrcRect->left <= 0 && pSrcRect->top <= 0 && pSrcRect->right >= (LONG)Extent.right &&
++                                pSrcRect->bottom >= (LONG)Extent.bottom));
++    if (!whole || ResolveMode != D3D12_RESOLVE_MODE_AVERAGE) {
++      WARN_ONCE("ResolveSubresourceRegion: only whole subresources with the average mode are supported");
++      return;
++    }
++    ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+   }
+ 
+   void STDMETHODCALLTYPE
+   SetViewInstanceMask(UINT Mask) {
+-    IMPLEMENT_ME
++    // View instancing is reported as not supported, and a pipeline without it ignores the mask.
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2058,8 +2262,232 @@ public:
+       cmd_cp.copy_length = sizeof(uint32_t);
+     }
+   }
++
++  void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *pSession) {}
++
++  void STDMETHODCALLTYPE
++  BeginRenderPass(
++      UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
++      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
++  ) {
++    D3D12_CPU_DESCRIPTOR_HANDLE handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
++    NumRenderTargets = std::min<UINT>(NumRenderTargets, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
++    pass_resolves_.clear();
++    auto end_access = [&](const D3D12_RENDER_PASS_ENDING_ACCESS &access) {
++      if (access.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
++        return;
++      auto &resolve = access.Resolve;
++      for (UINT i = 0; i < resolve.SubresourceCount; i++)
++        pass_resolves_.push_back(
++            {resolve.pSrcResource, resolve.pDstResource, resolve.pSubresourceParameters[i], resolve.Format,
++             resolve.ResolveMode}
++        );
++    };
++    for (UINT i = 0; i < NumRenderTargets; i++) {
++      auto &target = pRenderTargets[i];
++      handles[i] = target.cpuDescriptor;
++      if (target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
++        ClearRenderTargetView(target.cpuDescriptor, target.BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
++      end_access(target.EndingAccess);
++    }
++    if (pDepthStencil) {
++      auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
++      auto flags = (D3D12_CLEAR_FLAGS)0;
++      if (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
++        flags |= D3D12_CLEAR_FLAG_DEPTH;
++      if (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
++        flags |= D3D12_CLEAR_FLAG_STENCIL;
++      if (flags)
++        ClearDepthStencilView(
++            pDepthStencil->cpuDescriptor, flags, depth.Clear.ClearValue.DepthStencil.Depth,
++            stencil.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
++        );
++      end_access(pDepthStencil->DepthEndingAccess);
++    }
++    OMSetRenderTargets(NumRenderTargets, handles, FALSE, pDepthStencil ? &pDepthStencil->cpuDescriptor : nullptr);
++  }
++
++  void STDMETHODCALLTYPE
++  EndRenderPass() {
++    EndCommandListPass();
++    for (auto &resolve : pass_resolves_) {
++      auto rect = resolve.region.SrcRect;
++      bool whole = rect.right <= rect.left || rect.bottom <= rect.top;
++      ResolveSubresourceRegion(
++          resolve.dst, resolve.region.DstSubresource, resolve.region.DstX, resolve.region.DstY, resolve.src,
++          resolve.region.SrcSubresource, whole ? nullptr : &rect, resolve.format, resolve.mode
++      );
++    }
++    pass_resolves_.clear();
++    OMSetRenderTargets(0, nullptr, FALSE, nullptr);
++  }
++
++  // What follows belongs to features that CheckFeatureSupport() reports as not supported.
++
++  void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) {}
++
++  void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) {}
++
++  void STDMETHODCALLTYPE
++  BuildRaytracingAccelerationStructure(
++      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *, UINT,
++      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *
++  ) {
++    WARN_ONCE("BuildRaytracingAccelerationStructure: ray tracing is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  EmitRaytracingAccelerationStructurePostbuildInfo(
++      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *, UINT, const D3D12_GPU_VIRTUAL_ADDRESS *
++  ) {}
++
++  void STDMETHODCALLTYPE
++  CopyRaytracingAccelerationStructure(
++      D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE
++  ) {}
++
++  void STDMETHODCALLTYPE SetPipelineState1(ID3D12StateObject *) {}
++
++  void STDMETHODCALLTYPE
++  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *) {
++    WARN_ONCE("DispatchRays: ray tracing is not supported");
++  }
++
++  void STDMETHODCALLTYPE RSSetShadingRate(D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER *) {}
++
++  void STDMETHODCALLTYPE RSSetShadingRateImage(ID3D12Resource *) {}
++
++  void STDMETHODCALLTYPE
++  DispatchMesh(UINT, UINT, UINT) {
++    WARN_ONCE("DispatchMesh: mesh shaders are not supported");
++  }
+ };
+ 
++/**
++A bundle takes over state of the list that executes it, so it cannot be encoded on its own: it keeps the calls, and
++the executing list makes them again.
++*/
++class MTLD3D12BundleImpl final : public MTLD3D12GraphicsCommandListImpl {
++  using List = MTLD3D12GraphicsCommandListImpl;
++
++  Com<ID3D12PipelineState> initial_pipeline_;
++  std::vector<std::function<void(List &)>> calls_;
++
++  template <typename T>
++  static std::vector<T>
++  Copy(const T *pItems, UINT Count) {
++    return pItems ? std::vector<T>(pItems, pItems + Count) : std::vector<T>();
++  }
++
++public:
++  MTLD3D12BundleImpl(MTLD3D12Device *pDevice) : List(pDevice, D3D12_COMMAND_LIST_TYPE_BUNDLE) {}
++
++  HRESULT
++  Initialize(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialPipelineState) override {
++    initial_pipeline_ = pInitialPipelineState;
++    calls_.clear();
++    return List::Initialize(pAllocator, pInitialPipelineState);
++  }
++
++  void
++  Replay(List &list) {
++    if (initial_pipeline_)
++      list.SetPipelineState(initial_pipeline_.ptr());
++    for (auto &call : calls_)
++      call(list);
++  }
++
++#define DXMT_BUNDLE_CALL(name, parameters, ...)                                                                        \
++  void STDMETHODCALLTYPE name parameters override {                                                                    \
++    calls_.push_back([=](List &list) { list.name(__VA_ARGS__); });                                                     \
++  }
++
++  DXMT_BUNDLE_CALL(DrawInstanced, (UINT a, UINT b, UINT c, UINT d), a, b, c, d)
++  DXMT_BUNDLE_CALL(DrawIndexedInstanced, (UINT a, UINT b, UINT c, INT d, UINT e), a, b, c, d, e)
++  DXMT_BUNDLE_CALL(Dispatch, (UINT x, UINT y, UINT z), x, y, z)
++  DXMT_BUNDLE_CALL(
++      ExecuteIndirect,
++      (ID3D12CommandSignature * signature, UINT max_count, ID3D12Resource *arguments, UINT64 offset,
++       ID3D12Resource *count, UINT64 count_offset),
++      signature, max_count, arguments, offset, count, count_offset
++  )
++  DXMT_BUNDLE_CALL(IASetPrimitiveTopology, (D3D12_PRIMITIVE_TOPOLOGY topology), topology)
++  DXMT_BUNDLE_CALL(OMSetStencilRef, (UINT reference), reference)
++  DXMT_BUNDLE_CALL(SetPipelineState, (ID3D12PipelineState * pipeline), pipeline)
++  DXMT_BUNDLE_CALL(SetComputeRootSignature, (ID3D12RootSignature * signature), signature)
++  DXMT_BUNDLE_CALL(SetGraphicsRootSignature, (ID3D12RootSignature * signature), signature)
++  DXMT_BUNDLE_CALL(SetComputeRootDescriptorTable, (UINT i, D3D12_GPU_DESCRIPTOR_HANDLE base), i, base)
++  DXMT_BUNDLE_CALL(SetGraphicsRootDescriptorTable, (UINT i, D3D12_GPU_DESCRIPTOR_HANDLE base), i, base)
++  DXMT_BUNDLE_CALL(SetComputeRoot32BitConstant, (UINT i, UINT data, UINT offset), i, data, offset)
++  DXMT_BUNDLE_CALL(SetGraphicsRoot32BitConstant, (UINT i, UINT data, UINT offset), i, data, offset)
++  DXMT_BUNDLE_CALL(SetComputeRootConstantBufferView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++  DXMT_BUNDLE_CALL(SetGraphicsRootConstantBufferView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++  DXMT_BUNDLE_CALL(SetComputeRootShaderResourceView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++  DXMT_BUNDLE_CALL(SetGraphicsRootShaderResourceView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++  DXMT_BUNDLE_CALL(SetComputeRootUnorderedAccessView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++  DXMT_BUNDLE_CALL(SetGraphicsRootUnorderedAccessView, (UINT i, D3D12_GPU_VIRTUAL_ADDRESS address), i, address)
++#undef DXMT_BUNDLE_CALL
++
++  void STDMETHODCALLTYPE
++  SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) override {
++    calls_.push_back([heaps = Copy(Heaps, HeapCount)](List &list) {
++      list.SetDescriptorHeaps(heaps.size(), heaps.data());
++    });
++  }
++
++  void STDMETHODCALLTYPE
++  SetComputeRoot32BitConstants(UINT Index, UINT Count, const void *pData, UINT Offset) override {
++    calls_.push_back([=, data = Copy((const uint32_t *)pData, Count)](List &list) {
++      list.SetComputeRoot32BitConstants(Index, data.size(), data.data(), Offset);
++    });
++  }
++
++  void STDMETHODCALLTYPE
++  SetGraphicsRoot32BitConstants(UINT Index, UINT Count, const void *pData, UINT Offset) override {
++    calls_.push_back([=, data = Copy((const uint32_t *)pData, Count)](List &list) {
++      list.SetGraphicsRoot32BitConstants(Index, data.size(), data.data(), Offset);
++    });
++  }
++
++  void STDMETHODCALLTYPE
++  IASetVertexBuffers(UINT StartSlot, UINT Count, const D3D12_VERTEX_BUFFER_VIEW *Views) override {
++    calls_.push_back([=, views = Copy(Views, Count)](List &list) {
++      list.IASetVertexBuffers(StartSlot, views.size(), views.data());
++    });
++  }
++
++  void STDMETHODCALLTYPE
++  IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override {
++    calls_.push_back([view = Copy(pView, 1)](List &list) {
++      list.IASetIndexBuffer(view.empty() ? nullptr : view.data());
++    });
++  }
++
++  void STDMETHODCALLTYPE
++  OMSetBlendFactor(const FLOAT BlendFactors[4]) override {
++    calls_.push_back([factors = Copy(BlendFactors, 4)](List &list) {
++      list.OMSetBlendFactor(factors.empty() ? nullptr : factors.data());
++    });
++  }
++};
++
++void STDMETHODCALLTYPE
++MTLD3D12GraphicsCommandListImpl::ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
++  if (CommandList && CommandList->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
++    static_cast<MTLD3D12BundleImpl *>(CommandList)->Replay(*this);
++}
++
++static MTLD3D12GraphicsCommandListImpl *
++NewCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) {
++  return Type == D3D12_COMMAND_LIST_TYPE_BUNDLE ? new MTLD3D12BundleImpl(pDevice)
++                                                : new MTLD3D12GraphicsCommandListImpl(pDevice, Type);
++}
++
++HRESULT
++CreateClosedCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandList) {
++  return Com(NewCommandList(pDevice, Type))->QueryInterface(riid, ppCommandList);
++}
++
+ HRESULT STDMETHODCALLTYPE
+ MTLD3D12CommandAllocatorImpl::CreateCommandList(
+     UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, ID3D12PipelineState *pInitialPipelineState, REFIID riid,
+@@ -2068,7 +2496,7 @@ MTLD3D12CommandAllocatorImpl::CreateCommandList(
+   if (Type != type_)
+     return E_INVALIDARG;
+ 
+-  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_));
++  auto cmd_list = Com(NewCommandList(device_, Type));
+   HRESULT hr = cmd_list->Initialize(this, pInitialPipelineState);
+   if (FAILED(hr))
+     return hr;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index c6378081d00ee412cbe59b1c937cdec31fae78a6..eb1ae85a168f03933f2412b2be6fe5071b3cab32 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -48,10 +48,58 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+ 
++  struct TimestampResolve {
++    std::vector<TimestampSample> samples;
++    uint64_t *destination;
++  };
++
++  /**
++  The GPU stores a sample a while after the encoder that takes it, so that neither a fence nor an event makes it visible
++  to a later encoder. The samples are therefore read by the waiting thread, once the command buffer is done, and the
++  next Signal(), after which a game expects to find them, also comes from there.
++  */
++  WMT::Reference<WMT::CounterSampleBuffer> timestamp_buffer_;
++  uint32_t timestamp_next_ = 0;
++  // 32 KB, the limit of a counter sample buffer.
++  static constexpr uint32_t kTimestampsPerBuffer = 4096;
++  bool timestamps_pending_ = false;
++  // Keeps the signals that follow the one of the waiting thread in order.
++  WMT::Reference<WMT::SharedEvent> cpu_signal_event_;
++  uint64_t cpu_signal_value_ = 0;
++  bool cpu_signal_pending_ = false;
++
++  TimestampSample
++  TakeTimestampSample() {
++    if (!timestamp_buffer_ || timestamp_next_ == kTimestampsPerBuffer) {
++      timestamp_buffer_ = device_->GetMTLDevice().newCounterSampleBuffer(kTimestampsPerBuffer, true);
++      timestamp_next_ = 0;
++    }
++    return {timestamp_buffer_, timestamp_next_++};
++  }
++
++  static void
++  ResolveTimestamps(const TimestampResolve &resolve) {
++    auto &samples = resolve.samples;
++    for (size_t first = 0, end; first < samples.size(); first = end) {
++      auto &sample = samples[first];
++      for (end = first + 1; end < samples.size(); end++)
++        if (samples[end].buffer != sample.buffer || samples[end].index != sample.index + (end - first))
++          break;
++      auto destination = resolve.destination + first;
++      if (sample.buffer)
++        WMT::CounterSampleBuffer(sample.buffer).resolveCounterRange(sample.index, end - first, destination, (end - first) * 8);
++      else
++        memset(destination, 0, (end - first) * 8);
++    }
++  }
++
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+-    HANDLE semaphore{};
++    std::array<HANDLE, 2> semaphores{};
++    small_vector<TimestampResolve, 1> timestamp_resolves;
++    WMT::Reference<WMT::SharedEvent> signal_event;
++    uint64_t signal_value = 0;
+   };
+ 
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -76,8 +124,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+ 
+-      if (inflight.semaphore)
+-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
++      for (auto &resolve : inflight.timestamp_resolves)
++        ResolveTimestamps(resolve);
++      if (inflight.signal_event) {
++        inflight.signal_event.signalValue(inflight.signal_value);
++        cpu_signal_event_.signalValue(cpu_signal_event_.signaledValue() + 1);
++      }
++
++      for (auto semaphore : inflight.semaphores)
++        if (semaphore)
++          ReleaseSemaphore(semaphore, 1, nullptr);
+ 
+       inflight = {};
+ 
+@@ -143,6 +199,7 @@ public:
+     queue_.addResidencySet(device_->GetGlobalResidencySet());
+ 
+     fence_ = metal_device.newFence();
++    cpu_signal_event_ = metal_device.newSharedEvent();
+ 
+     WMT::Reference<WMT::Error> err;
+     auto occlusion_query_resolve_function = device_->GetKernelLibrary().newFunction("cs_occlusion_query_resolve");
+@@ -196,7 +253,7 @@ public:
+       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
+       D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    WARN_ONCE("UpdateTileMappings: tiled resources are not supported");
+   };
+ 
+   void STDMETHODCALLTYPE CopyTileMappings(
+@@ -204,7 +261,7 @@ public:
+       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
+       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    WARN_ONCE("CopyTileMappings: tiled resources are not supported");
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -228,7 +285,7 @@ public:
+           break;
+         case EncoderType::Clear: {
+           auto data = static_cast<ClearEncoderData *>(current);
+-          {
++          if (!data->merged) {
+             WMTRenderPassInfo info;
+             WMT::InitializeRenderPassInfo(info);
+             if (data->clear_dsv) {
+@@ -403,6 +460,41 @@ public:
+           encoder.endEncoding();
+           break;
+         }
++        case EncoderType::Timestamp: {
++          auto data = static_cast<TimestampEncoderData *>(current);
++          auto sample = TakeTimestampSample();
++          {
++            std::lock_guard<dxmt::mutex> lock(data->heap->timestamps_mutex);
++            data->heap->timestamps[data->index] = sample;
++          }
++          WMTSampleBufferAttachmentInfo info{};
++          info.sample_buffer = sample.buffer;
++          // The start of the encoder is before it waits for the fence, that is, before the preceding work has ended.
++          info.start_of_encoder_sample_index = ~0ull;
++          info.end_of_encoder_sample_index = sample.index;
++          auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&info, 1);
++          encoder.waitForFence(fence_);
++          // Metal takes no sample in an encoder without work.
++          wmtcmd_blit_fillbuffer fill;
++          fill.next.set(nullptr);
++          fill.type = WMTBlitCommandFillBuffer;
++          fill.buffer = data->heap->query_heap;
++          fill.offset = 0;
++          fill.length = 4;
++          fill.value = 0;
++          encoder.encodeCommands((const wmtcmd_blit_nop *)&fill);
++          encoder.updateFence(fence_);
++          encoder.endEncoding();
++          break;
++        }
++        case EncoderType::TimestampResolve: {
++          auto data = static_cast<TimestampResolveEncoderData *>(current);
++          std::lock_guard<dxmt::mutex> lock(data->heap->timestamps_mutex);
++          auto first = data->heap->timestamps.begin() + data->index;
++          scope.inflight.timestamp_resolves.push_back({{first, first + data->count}, data->destination});
++          timestamps_pending_ = true;
++          break;
++        }
+         }
+         current = current->next;
+       }
+@@ -421,7 +513,20 @@ public:
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+-    static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
++    auto event = static_cast<MTLD3D12Fence *>(pFence)->PrepareSignal(Value);
++    if (cpu_signal_pending_) {
++      cmdbuf.encodeWaitForEvent(cpu_signal_event_, cpu_signal_value_);
++      cpu_signal_pending_ = false;
++    }
++    if (timestamps_pending_) {
++      scope.inflight.signal_event = event;
++      scope.inflight.signal_value = Value;
++      cpu_signal_value_++;
++      cpu_signal_pending_ = true;
++      timestamps_pending_ = false;
++    } else {
++      cmdbuf.encodeSignalEvent(event, Value);
++    }
+     return S_OK;
+   };
+ 
+@@ -435,15 +540,26 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetTimestampFrequency(UINT64 *pFrequency) {
+-    // FIXME: stub
+-    if (pFrequency)
+-      *pFrequency = 1;
++    if (!pFrequency)
++      return E_INVALIDARG;
++    *pFrequency = 1'000'000'000; // Metal reports nanoseconds
+     return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetClockCalibration(UINT64 *gpu_timestamp, UINT64 *cpu_timestamp) {
+-    return E_NOTIMPL;
++    if (!gpu_timestamp || !cpu_timestamp)
++      return E_INVALIDARG;
++    // The end of a command buffer is a moment that both clocks know.
++    auto pool = WMT::MakeAutoreleasePool();
++    auto cmdbuf = queue_.commandBuffer();
++    cmdbuf.commit();
++    cmdbuf.waitUntilCompleted();
++    LARGE_INTEGER counter;
++    QueryPerformanceCounter(&counter);
++    *cpu_timestamp = counter.QuadPart;
++    *gpu_timestamp = cmdbuf.gpuEndTime();
++    return S_OK;
+   };
+ 
+   D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE
+@@ -461,7 +577,7 @@ public:
+   }
+ 
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
++  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLatencyWaitable, HANDLE hThrottle, double after) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+@@ -479,7 +595,7 @@ public:
+       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+     else
+       cmdbuf.presentDrawable(drawable);
+-    scope.inflight.semaphore = hLantecyWaitable;
++    scope.inflight.semaphores = {hLatencyWaitable, hThrottle};
+ 
+     return S_OK;
+   }
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index caff813b739f01d670da20108b8922b21df2c65c..cd6da8c09cc8d2bf85fbb1f97af921625d3c6374 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -38,9 +38,17 @@
+     __builtin_unreachable();                                                                                           \
+   } while (0);
+ 
++// For calls that a game can repeat in every frame.
++#define WARN_ONCE(...)                                                                                                 \
++  do {                                                                                                                 \
++    static std::atomic_flag warned;                                                                                    \
++    if (!warned.test_and_set())                                                                                        \
++      WARN(__VA_ARGS__);                                                                                               \
++  } while (0)
++
+ namespace dxmt {
+ 
+-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
++class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList6 {
+ public:
+   EncoderData *entry;
+   size_t encoder_count;
+@@ -57,7 +65,9 @@ public:
+ 
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++  // Both semaphores are released when the GPU is done with the frame.
++  virtual HRESULT
++  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLatencyWaitable, HANDLE hThrottle, double after) = 0;
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource {
+@@ -92,6 +102,13 @@ public:
+ class MTLD3D12Fence : public ID3D12Fence1 {
+ public:
+   Rc<Fence> fence;
++
++  /**
++  The event on which a queue can signal this value. Two queues can signal in another order than the one of the calls, so
++  a value below the last requested one is normal. Only one below the completed value goes back, which a Metal event can
++  not: that takes a new event.
++  */
++  virtual WMT::SharedEvent PrepareSignal(UINT64 Value) = 0;
+ };
+ 
+ class MTLD3D12RootSignature : public ID3D12RootSignature {
+@@ -102,6 +119,9 @@ public:
+   virtual void ReleasePrivate() = 0;
+ 
+   uint32_t UploadQwords;
++  // Where the root arguments hold the start of the bound descriptor heaps, if the shaders may index them directly.
++  uint32_t ResourceHeapQwordOffset = ~0u;
++  uint32_t SamplerHeapQwordOffset = ~0u;
+   uint32_t ParameterSlots;
+   uint32_t const *SlotQwordOffsets;
+ 
+@@ -122,11 +142,22 @@ public:
+   virtual void ReleasePrivate() = 0;
+ };
+ 
++struct TimestampSample {
++  WMT::Reference<WMT::CounterSampleBuffer> buffer;
++  uint32_t index = 0;
++};
++
+ class MTLD3D12QueryHeap : public ID3D12QueryHeap {
+ public:
+   WMT::Reference<WMT::Buffer> query_heap;
+   uint64_t query_heap_address;
+   size_t query_count;
++  /**
++  Where the last submitted EndQuery() of each index puts its sample. It takes a new place every time, because the queue
++  reads the samples a while after the GPU is done with them, when the next frame may be writing its own.
++  */
++  std::vector<TimestampSample> timestamps;
++  dxmt::mutex timestamps_mutex;
+ };
+ 
+ class MTLD3D12PipelineState : public ID3D12PipelineState {
+@@ -135,6 +166,15 @@ public:
+ 
+   static HRESULT
+   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
++
++  /**
++  Takes the function from the shader cache, or converts it and stores it there. Null if it fails.
++  The bytecodes, the arguments and the name are the key: they must hold everything that the conversion depends on.
++  */
++  static WMT::Reference<WMT::Function> CompileFunction(
++      WMT::Device Device, const std::string &Name, std::initializer_list<D3D12_SHADER_BYTECODE> Bytecodes, void *pArgs,
++      const std::function<int(SM50_SHADER_COMPILATION_ARGUMENT_DATA *, sm50_bitcode_t *, sm50_error_t *)> &Convert
++  );
+ };
+ 
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+@@ -170,7 +210,7 @@ public:
+   virtual void ReleasePrivate() = 0;
+ };
+ 
+-class MTLD3D12Device : public ID3D12Device5 {
++class MTLD3D12Device : public ID3D12Device8 {
+ public:
+   virtual WMT::Device GetMTLDevice() = 0;
+ 
+@@ -212,6 +252,15 @@ CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDes
+ HRESULT
+ CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator);
+ 
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *pBlob, SIZE_T BlobSize, REFIID riid, void **ppLibrary);
++
++// Identifies this translation layer. The compiled shaders themselves are in the shader cache.
++HRESULT GetCachedPipelineBlob(ID3DBlob **ppBlob);
++
++HRESULT
++CreateClosedCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandList);
++
+ HRESULT
+ CreateDescriptorHeap(
+     MTLD3D12Device *pDevice, const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap
+diff --git a/src/d3d12/d3d12_fence.cpp b/src/d3d12/d3d12_fence.cpp
+index 0a594a3ef03edb0cffc5ce143f325d16594c43ce..b0f3179c34d410ec934e4fcd0ac28102d46fbc6a 100644
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -34,7 +34,7 @@ public:
+   HRESULT
+   Initialize(UINT64 InitialValue) {
+     fence = new Fence(device_->GetMTLDevice());
+-    fence->signal(InitialValue);
++    fence->sharedEvent().signalValue(InitialValue);
+     return S_OK;
+   }
+ 
+@@ -81,10 +81,17 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Signal(UINT64 Value) {
+-    fence->signal(Value);
++    PrepareSignal(Value).signalValue(Value);
+     return S_OK;
+   }
+ 
++  WMT::SharedEvent
++  PrepareSignal(UINT64 Value) {
++    if (Value < fence->completedValue())
++      fence = new Fence(device_->GetMTLDevice());
++    return fence->sharedEvent();
++  }
++
+   D3D12_FENCE_FLAGS STDMETHODCALLTYPE
+   GetCreationFlags() {
+     return flags_;
+diff --git a/src/d3d12/d3d12_query_heap.cpp b/src/d3d12/d3d12_query_heap.cpp
+index 75fef855be63c0c66ce9e363a299a7c7610e14a8..aeebc6461f146ca4e8e1af24d081d22cdd4627f9 100644
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -49,6 +49,9 @@ public:
+     }
+     query_heap_address = info.gpu_address;
+     device_->RegisterResidency(query_heap);
++
++    if (pDesc->Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
++      timestamps.resize(query_count);
+     return S_OK;
+   }
+ 
