@@ -2,6 +2,7 @@ import Foundation
 
 public enum BonfireError: Error, CustomStringConvertible {
     case engineNotFound
+    case rosettaMissing
     case fileNotFound(String)
     case prefixSetupFailed(Int32)
     case steamInstallFailed(Int32)
@@ -10,6 +11,8 @@ public enum BonfireError: Error, CustomStringConvertible {
         switch self {
         case .engineNotFound:
             "Engine not found. Run runtime/scripts/build-all.sh or set BONFIRE_ENGINE to the path of the engine."
+        case .rosettaMissing:
+            "Bonfire needs Rosetta. Open Terminal, run softwareupdate --install-rosetta, and open Bonfire again."
         case .fileNotFound(let path):
             "File not found: \(path)"
         case .prefixSetupFailed(let code):
@@ -36,6 +39,8 @@ public struct Engine: Sendable {
     /// (development checkout).
     public static func locate() throws -> Engine {
         let fm = FileManager.default
+        // The whole engine is x86_64, and macOS does not come with what runs it.
+        guard fm.fileExists(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime") else { throw BonfireError.rosettaMissing }
         if let path = ProcessInfo.processInfo.environment["BONFIRE_ENGINE"] {
             let engine = Engine(root: URL(fileURLWithPath: path))
             guard fm.isExecutableFile(atPath: engine.wine.path) else { throw BonfireError.engineNotFound }

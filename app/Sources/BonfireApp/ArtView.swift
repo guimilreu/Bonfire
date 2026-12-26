@@ -14,6 +14,8 @@ struct ArtView: View {
             .overlay {
                 if let image {
                     Image(decorative: image, scale: 1)
+                        // The small icons of old games are drawn pixel by pixel, and blur when they grow.
+                        .interpolation(image.width < 64 ? .none : .high)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .transition(.opacity)

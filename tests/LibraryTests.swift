@@ -6,6 +6,9 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct LibraryTests {
+    /// Before anything asks where Bonfire keeps its files.
+    init() { _ = Demo.folder }
+
     private func model() -> LibraryModel {
         _ = Demo.folder
         return LibraryModel(phase: .ready, games: Demo.games)

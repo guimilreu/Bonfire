@@ -16,7 +16,13 @@ struct BonfireApp: App {
         .defaultSize(width: 1280, height: 860)
         .commands {
             // A single window: the launcher is the whole screen, not a document.
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("Add a game…") {
+                    model.chooseGame()
+                }
+                .keyboardShortcut("o")
+                .disabled(!model.canAdd)
+            }
             CommandGroup(after: .toolbar) {
                 Button("Search games") {
                     model.openSearch()

@@ -40,12 +40,13 @@ struct LibraryView: View {
         .onKeyPress(.return) { send(.confirm) }
         .onKeyPress(.escape) { send(.back) }
         .onKeyPress(.delete) {
+            guard model.editedRow == nil else { return .ignored }
             model.deleteSearchCharacter()
             return model.search == nil ? .ignored : .handled
         }
         .onKeyPress(characters: .alphanumerics.union(.whitespaces).union(.punctuationCharacters)) { press in
             // With ⌘ or ⌃ it is a system shortcut, not text.
-            guard press.modifiers.isDisjoint(with: [.command, .control]) else { return .ignored }
+            guard press.modifiers.isDisjoint(with: [.command, .control]), model.editedRow == nil else { return .ignored }
             model.type(press.characters)
             return .handled
         }
@@ -53,6 +54,15 @@ struct LibraryView: View {
             if case .active = phase {
                 model.pointerMoved()
             }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, model.canAdd else { return false }
+            Task { await model.add(url) }
+            return true
+        } isTargeted: { model.isDropTarget = $0 && model.canAdd }
+        // A text field takes the keyboard while it is open.
+        .onChange(of: model.editedRow) { _, row in
+            if row == nil { focused = true }
         }
         .onAppear {
             focused = true
@@ -64,6 +74,7 @@ struct LibraryView: View {
     }
 
     private func send(_ input: Input) -> KeyPress.Result {
+        guard model.editedRow == nil else { return .ignored }
         model.handle(input)
         return .handled
     }
@@ -128,8 +139,10 @@ private struct Bar: View {
         HStack(spacing: 6) {
             if model.phase == .ready {
                 HStack(spacing: 7) {
-                    Circle().fill(model.steamRunning ? Palette.run : Palette.off).frame(width: 8, height: 8)
-                    Text(model.steamRunning ? "Steam" : "Steam closed")
+                    if model.hasSteam {
+                        Circle().fill(model.steamRunning ? Palette.run : Palette.off).frame(width: 8, height: 8)
+                        Text(model.steamRunning ? "Steam" : "Steam closed")
+                    }
                     TimelineView(.everyMinute) { context in
                         Text(context.date, format: .dateTime.hour().minute()).monospacedDigit()
                     }
@@ -144,8 +157,11 @@ private struct Bar: View {
                 } else {
                     tool("magnifyingglass", "Search games", action: model.openSearch)
                 }
-                tool("arrow.clockwise", model.isRefreshing ? "Refreshing the library" : "Refresh library", action: model.refreshLibrary)
-                    .disabled(model.isRefreshing)
+                tool("plus", "Add a game", action: model.chooseGame)
+                if model.hasSteam {
+                    tool("arrow.clockwise", model.isRefreshing ? "Refreshing the library" : "Refresh library", action: model.refreshLibrary)
+                        .disabled(model.isRefreshing)
+                }
                 tool("gearshape.fill", "Bonfire settings") { model.panel == .app ? model.closePanel() : model.open(.app) }
             }
             tool(scheme == .dark ? "sun.max.fill" : "moon.fill", "Switch light and dark") {
@@ -196,7 +212,8 @@ private struct Stage: View {
         GeometryReader { proxy in
             let cover = Self.cover(in: proxy.size)
             ZStack(alignment: .topLeading) {
-                Dots(hearth: hearth, power: power, isMoving: isMoving)
+                // The report draws the session with dots of its own.
+                Dots(hearth: hearth, power: power, isMoving: isMoving).opacity(model.panel == .report ? 0 : 1)
                 content(cover: cover)
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
@@ -206,6 +223,7 @@ private struct Stage: View {
         .clipShape(.rect(cornerRadius: 44, style: .continuous))
         .animation(.liquid, value: model.panel)
         .animation(.liquid, value: model.phase)
+        .animation(.liquid, value: model.isDropTarget)
     }
 
     /// The cover of the focused game stands at the right, on the fire.
@@ -215,7 +233,7 @@ private struct Stage: View {
         return CGRect(x: size.width - width - max(size.width * 0.09, 90), y: (size.height - height) / 2, width: width, height: height)
     }
 
-    private var isSetup: Bool { model.phase != .ready }
+    private var isSetup: Bool { model.phase != .ready || model.isDropTarget }
 
     private func hearth(_ size: CGSize) -> (center: CGPoint, reach: Double) {
         if isSetup {
@@ -227,6 +245,7 @@ private struct Stage: View {
     }
 
     private var power: Double {
+        if model.isDropTarget { return 0.7 }
         if model.panel != .none { return 0 }
         guard model.phase == .ready else { return model.phase == .loading ? 0 : 0.7 }
         guard let game = model.selected else { return 0 }
@@ -241,6 +260,18 @@ private struct Stage: View {
 
     @ViewBuilder
     private func content(cover: CGRect) -> some View {
+        if model.isDropTarget {
+            Setup(title: ["Drop it to", "add the game"], detail: "The .exe of the game, or its whole folder.")
+        } else if model.panel == .add {
+            AddPanel(model: model)
+                .transition(.scale(scale: 0.94).combined(with: .opacity))
+        } else {
+            library(cover: cover)
+        }
+    }
+
+    @ViewBuilder
+    private func library(cover: CGRect) -> some View {
         switch model.phase {
         case .loading:
             Color.clear
@@ -249,11 +280,17 @@ private struct Stage: View {
                 title: ["The engine", "is missing"],
                 detail: "Run runtime/scripts/build-all.sh in the project folder, then open Bonfire again."
             )
+        case .rosettaMissing:
+            Setup(
+                title: ["Bonfire needs", "Rosetta"],
+                detail: "It is a free part of macOS that runs Windows games on Apple silicon. Copy the command, run it in Terminal, and Bonfire continues by itself.",
+                model: model
+            )
         case .steamMissing:
             Setup(
-                title: ["Play your", "Steam games"],
-                detail: model.notice ?? "Bonfire downloads the official Steam installer and sets everything up. It takes about a minute.",
-                button: ("Install Steam", model.installSteam)
+                title: ["Play your", "Windows games"],
+                detail: model.notice ?? "Bonfire downloads the official Steam installer and sets everything up in about a minute. Or add any game you already have.",
+                model: model
             )
         case .installingSteam(let step):
             Setup(title: ["Setting up", "Steam"], detail: step)
@@ -261,27 +298,31 @@ private struct Stage: View {
             Setup(
                 title: ["Sign in", "to Steam"],
                 detail: model.notice ?? "Its window opens in a moment. Once you sign in, your games appear here.",
-                button: ("Open Steam", model.openSteam)
+                model: model
             )
         case .ready:
-            if model.panel != .none {
+            if model.panel == .report, let game = model.selected, let report = model.reports[game.id] {
+                ReportPanel(model: model, game: game, report: report)
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
+            } else if model.panel != .none {
                 SettingsPanel(model: model)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else if let game = model.selected {
                 GameView(model: model, game: game, cover: cover)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else {
-                Empty(filter: model.filter, search: model.search)
+                Empty(filter: model.filter, search: model.search, notice: model.notice)
             }
         }
     }
 }
 
-/// Before the first game: one thing to do, next to a big fire.
+/// Before the first game: what to do, next to a big fire.
 private struct Setup: View {
     let title: [String]
     let detail: String
-    var button: (name: String, action: () -> Void)?
+    /// Present when there is something to press.
+    var model: LibraryModel?
 
     var body: some View {
         GeometryReader { proxy in
@@ -304,10 +345,18 @@ private struct Setup: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .frame(maxWidth: 420, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                if let button {
-                    Button(button.name, action: button.action)
-                        .buttonStyle(Pill(tone: .hot, isLarge: true))
-                        .keyboardShortcut(.defaultAction)
+                if let model {
+                    HStack(spacing: 10) {
+                        ForEach(Array(model.setupActions.enumerated()), id: \.offset) { index, action in
+                            Button(action.name, action: action.run)
+                                .buttonStyle(
+                                    Pill(
+                                        tone: index == 0 ? .hot : .ghost, isLarge: true,
+                                        isFocused: index == model.setupIndex && !model.usesPointer
+                                    )
+                                )
+                        }
+                    }
                 }
             }
             .padding(48)
@@ -319,11 +368,12 @@ private struct Setup: View {
 private struct Empty: View {
     let filter: Filter
     let search: String?
+    let notice: String?
 
     var body: some View {
         VStack(spacing: 10) {
             Text(text.title).font(.wide(28))
-            Text(text.detail).font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.7))
+            Text(notice ?? text.detail).font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.7))
         }
         .multilineTextAlignment(.center)
     }
@@ -331,7 +381,7 @@ private struct Empty: View {
     private var text: (title: String, detail: String) {
         if search?.isEmpty == false { return ("No games with that name", "Esc goes back to your library.") }
         return switch filter {
-        case .installed: ("No games installed", "Choose a game in All and install it from there.")
+        case .installed: ("No games installed", "Choose a game in All and install it from there, or add one you have.")
         case .favorites: ("No favorites yet", "Star a game and it appears here.")
         default: ("Nothing here", "Go back to All to see your library.")
         }
@@ -348,7 +398,16 @@ private struct GameView: View {
         ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 0) {
                 if let summary = model.summaries[game.id] {
-                    Session(summary: summary)
+                    if model.hasReport {
+                        Button { model.open(.report) } label: { Session(summary: summary, opens: true).padding(.horizontal, 22).padding(.vertical, 10) }
+                            .buttonStyle(.plain)
+                            .focusRing(model.focus == .session && !model.usesPointer, color: Palette.hot)
+                            // The text stays in line with the name of the game; only the ring goes around it.
+                            .padding(.horizontal, -22).padding(.vertical, -10)
+                            .help("See the last session")
+                    } else {
+                        Session(summary: summary, opens: false)
+                    }
                 }
                 Spacer(minLength: 16)
                 Text(game.name)
@@ -377,7 +436,23 @@ private struct GameView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    @ViewBuilder
     private var actions: some View {
+        if let preparation = model.preparation, model.isActive(game) {
+            HStack(spacing: 10) {
+                if preparation.canSkip {
+                    Button("Skip", action: model.primaryAction)
+                        .buttonStyle(Pill(tone: .hot, isLarge: true, isFocused: isFocused(0)))
+                }
+                Button("Cancel", action: model.quit)
+                    .buttonStyle(Pill(tone: .ghost, isLarge: true, isFocused: isFocused(1) || !preparation.canSkip && isFocused(0)))
+            }
+        } else {
+            gameActions
+        }
+    }
+
+    private var gameActions: some View {
         HStack(spacing: 10) {
             Button(primaryTitle, action: model.primaryAction)
                 .buttonStyle(Pill(tone: game.downloadProgress == nil ? .hot : .ghost, isLarge: true, isFocused: isFocused(0)))
@@ -404,6 +479,7 @@ private struct GameView: View {
         if case .starting(let id, _) = model.session, id == game.id { return "Cancel" }
         if model.isActive(game) { return "Quit game" }
         if game.downloadProgress != nil { return "Downloading" }
+        if game.isMissing { return "Locate…" }
         return game.isInstalled ? "Play" : "Install"
     }
 
@@ -411,7 +487,7 @@ private struct GameView: View {
     @ViewBuilder
     private var status: some View {
         if case .starting(let id, _) = model.session, id == game.id {
-            Text("Opening through Steam…")
+            starting
         } else if case .playing(let id, let since) = model.session, id == game.id {
             TimelineView(.periodic(from: since, by: 60)) { context in
                 let minutes = Int(context.date.timeIntervalSince(since) / 60)
@@ -422,6 +498,8 @@ private struct GameView: View {
                 Text("\(Int((progress * 100).rounded()))% downloaded by Steam")
                 DotProgress(value: progress)
             }
+        } else if let added = game.added, game.isMissing, model.notice == nil {
+            warning("\(added.executable.lastPathComponent) is not where it was. If it is on another disk, connect it. If it moved, locate it.")
         } else if let failure = model.failures[game.id] {
             warning(failure)
         } else if let notice = model.notice {
@@ -430,6 +508,21 @@ private struct GameView: View {
             warning("Uses \(antiCheat), which does not run on Wine. It probably won't open.")
         } else {
             Text(facts)
+        }
+    }
+
+    @ViewBuilder
+    private var starting: some View {
+        switch model.preparation {
+        case .restartingSteam: Text("Restarting Steam to apply your settings…")
+        case .engine: Text("Getting the engine ready. This only takes time once, and after an update.")
+        case .effects(let count, let progress):
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Getting \(count) effects ready again, so that they do not stall the game…")
+                if let progress { DotProgress(value: progress) }
+            }
+        case nil:
+            Text(model.isPreparing ? "Preparing the Windows environment…" : game.added == nil ? "Opening through Steam…" : "Opening…")
         }
     }
 
@@ -454,6 +547,8 @@ private struct GameView: View {
 /// What was measured the last time the game ran.
 private struct Session: View {
     let summary: SessionSummary
+    /// There is more to see behind it.
+    let opens: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 34) {
@@ -462,7 +557,13 @@ private struct Session: View {
                 fact("\(Int(delay.rounded())) ms", "Frame to screen")
             }
             fact(summary.hitches == 0 ? "None" : "\(summary.hitches)", "Hitches")
+            if opens {
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.65))
+                    .frame(maxHeight: .infinity)
+            }
         }
+        .fixedSize()
+        .contentShape(.rect)
     }
 
     private func fact(_ value: String, _ label: String) -> some View {
@@ -538,14 +639,11 @@ private struct Tile: View {
                 .frame(width: Shelf.tile.width, height: Shelf.tile.height)
                 .opacity(game.isInstalled || isOn || isHovered ? 1 : 0.45)
                 .overlay(alignment: .topTrailing) {
-                    if model.isFavorite(game) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Palette.hot)
-                            .frame(width: 24, height: 24)
-                            .background(Color(white: 0.09), in: .circle)
-                            .padding(6)
+                    VStack(spacing: 4) {
+                        if model.isFavorite(game) { badge("star.fill") }
+                        if game.isMissing { badge("exclamationmark.triangle.fill") }
                     }
+                    .padding(6)
                 }
                 .overlay(alignment: .bottom) {
                     if let progress = game.downloadProgress {
@@ -574,12 +672,20 @@ private struct Tile: View {
         .simultaneousGesture(TapGesture(count: 2).onEnded { model.play(game) })
         .contextMenu { TileMenu(model: model, game: game) }
         .help(game.name)
-        .accessibilityLabel(game.name)
+        .accessibilityLabel(game.isMissing ? "\(game.name), not found" : game.name)
         .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private func badge(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(Palette.hot)
+            .frame(width: 24, height: 24)
+            .background(Color(white: 0.09), in: .circle)
     }
 }
 
-/// The cover of a game, or its name when Steam has no art for it.
+/// The cover of a game, or its name when there is no art for it, below the icon of its executable if it has one.
 private struct CoverView: View {
     let game: Game
     let maxPixel: Int
@@ -589,13 +695,20 @@ private struct CoverView: View {
             ArtView(url: art, maxPixel: maxPixel).background(Palette.blank)
         } else {
             GeometryReader { proxy in
-                Text(game.name)
-                    .font(.wide(proxy.size.width * 0.13, .heavy))
-                    .foregroundStyle(.white)
-                    .minimumScaleFactor(0.6)
-                    .padding(proxy.size.width * 0.12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                    .background(Palette.blank)
+                let side = proxy.size.width
+                VStack(alignment: .leading, spacing: 0) {
+                    if let icon = game.icon {
+                        ArtView(url: icon, maxPixel: 256).frame(width: side * 0.42, height: side * 0.42)
+                    }
+                    Spacer(minLength: 0)
+                    Text(game.name)
+                        .font(.wide(side * 0.13, .heavy))
+                        .foregroundStyle(.white)
+                        .minimumScaleFactor(0.6)
+                }
+                .padding(side * 0.12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .background(Palette.blank)
             }
         }
     }
@@ -608,7 +721,12 @@ private struct TileMenu: View {
 
     var body: some View {
         if model.isActive(game) {
-            Button("Quit game") { model.play(game) }
+            Button("Quit game") {
+                model.select(game)
+                model.quit()
+            }
+        } else if game.isMissing {
+            Button("Locate…") { model.play(game) }
         } else if game.isInstalled {
             Button("Play") { model.play(game) }
         } else if game.downloadProgress == nil {
@@ -619,14 +737,14 @@ private struct TileMenu: View {
         Button(model.isHidden(game) ? "Show in library" : "Hide from library") { model.toggleHidden(game) }
         Divider()
         Button("Game settings…") { model.openSettings(for: game) }
-        if game.isInstalled {
+        if game.isInstalled, game.added == nil {
             Button("Uninstall…", role: .destructive) { model.uninstall(game) }
         }
-        if let folder = game.installFolder {
-            Button("Show game files") {
-                let url = SteamLibrary().root.appending(path: "steamapps/common/\(folder)")
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
+        if let files = game.files {
+            Button("Show game files") { NSWorkspace.shared.activateFileViewerSelecting([files]) }
+        }
+        if game.added != nil {
+            Button("Remove from library…", role: .destructive) { model.remove(game) }
         }
     }
 }
@@ -638,8 +756,10 @@ private struct Hints: View {
 
     var body: some View {
         HStack(spacing: 20) {
-            hint(controllerConnected ? "dpad.fill" : "arrow.up.and.down.and.arrow.left.and.right", "Navigate")
-            hint(controllerConnected ? "a.circle.fill" : "return", confirmLabel)
+            if model.panel != .report {
+                hint(controllerConnected ? "dpad.fill" : "arrow.up.and.down.and.arrow.left.and.right", "Navigate")
+                hint(controllerConnected ? "a.circle.fill" : "return", confirmLabel)
+            }
             if model.panel != .none || model.search != nil {
                 hint(controllerConnected ? "b.circle.fill" : "escape", "Back")
             } else if controllerConnected {
@@ -655,14 +775,20 @@ private struct Hints: View {
     }
 
     private var confirmLabel: String {
+        if model.editedRow != nil { return "Save" }
+        if model.panel == .add { return "Choose" }
         if model.panel != .none { return "Change" }
         guard let game = model.selected, model.focus != .filters, model.search == nil else { return "Choose" }
         switch model.focus {
+        case .session: return "See the last session"
+        case _ where model.isActive(game) && model.preparation != nil:
+            return model.focus == .actions(1) || model.preparation?.canSkip == false ? "Cancel" : "Skip"
         case .actions(1): return "Game settings"
         case .actions(2): return model.isFavorite(game) ? "Remove from favorites" : "Add to favorites"
         default:
             if model.isActive(game) { return "Quit" }
             if game.downloadProgress != nil { return "Downloading" }
+            if game.isMissing { return "Locate" }
             return game.isInstalled ? "Play" : "Install"
         }
     }

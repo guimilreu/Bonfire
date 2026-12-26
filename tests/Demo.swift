@@ -32,8 +32,29 @@ enum Demo {
     }
 
     static let summaries = [
-        1: SessionSummary(duration: 5_400, framesPerSecond: 118, frametimeP99: 11, hitches: 3, presentToDisplay: 19)
+        1: SessionSummary(duration: 5_400, framesPerSecond: 107, frametimeP99: 11, hitches: 14, presentToDisplay: 19)
     ]
+
+    /// An hour and a half at 120 fps with heavier stretches, and hitches where new places come up.
+    static func report(_ causes: [HitchCause] = [.pipelineCompilation, .shaderTranslation, .pipelineCompilation, .loading, .game]) -> SessionReport {
+        let seconds = 5_400
+        let rate = (0..<seconds).map { second in
+            let time = Double(second)
+            let heavy = max(0, sin(time / 410) * sin(time / 97 + 1)) * 46
+            return Int(118 - heavy - Double(second * 7919 % 5))
+        }
+        let hitches = (0..<14).map { index in
+            Hitch(time: Double(index * index * 26 + 40), duration: 60 + Double(index * 37 % 90), cause: causes[index % causes.count])
+        }
+        return SessionReport(hitches: hitches, framesPerSecond: rate)
+    }
+
+    /// An invented program with an icon.
+    static func program(_ path: String) throws -> URL {
+        let url = folder.appending(path: "programs/\(path)")
+        try FakeProgram.write(url, icon: FakeProgram.icon())
+        return url
+    }
 
     private static func cover(_ index: Int) -> URL {
         let (name, back, front) = titles[index]

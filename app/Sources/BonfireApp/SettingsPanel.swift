@@ -6,28 +6,59 @@ struct SettingsPanel: View {
     let model: LibraryModel
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.padding(.vertical, 20)
+            // In a small window; the row in focus stays in sight.
+            ScrollViewReader { scroll in
+                ScrollView {
+                    content.padding(.vertical, 40).frame(maxWidth: .infinity)
+                }
+                .scrollIndicators(.never)
+                .onChange(of: model.panelRow, initial: true) { _, row in
+                    guard !model.usesPointer, model.panelRows.indices.contains(row) else { return }
+                    withAnimation(.liquid) { scroll.scrollTo(model.panelRows[row].id, anchor: .center) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            Button(action: model.closePanel) { Image(systemName: "xmark") }
+                .buttonStyle(Pill(tone: .ghost, isRound: true))
+                .padding(26)
+                .help("Close")
+                .accessibilityLabel("Close settings")
+        }
+    }
+
+    private var content: some View {
         let rows = Array(model.panelRows.enumerated())
-        VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
             Text(model.panel == .game ? model.selected?.name ?? "" : "Settings")
                 .font(.wide(30, .heavy))
                 .lineLimit(2)
                 .minimumScaleFactor(0.6)
                 .padding(.bottom, 14)
-            ForEach(rows.filter { $0.element.isChoice }, id: \.element.id) { index, row in
-                if case .choice(let options, let selected, let select) = row.kind {
-                    Choice(title: row.title, options: options, index: selected, isFocused: isFocused(index)) { option in
-                        model.focusPanelRow(index)
-                        select(option)
+            ForEach(rows.filter { !$0.element.isAction }, id: \.element.id) { index, row in
+                Group {
+                    switch row.kind {
+                    case .choice(let options, let selected, let select):
+                        Choice(title: row.title, options: options, index: selected, isFocused: isFocused(index)) { option in
+                            model.focusPanelRow(index)
+                            select(option)
+                        }
+                    case .text(let value, let placeholder, _):
+                        TextRow(model: model, row: row, value: value, placeholder: placeholder, isFocused: isFocused(index))
+                    case .action: EmptyView()
                     }
-                    .onHover { if $0 { model.focusPanelRow(index) } }
                 }
+                .onHover { if $0 { model.pointerEntered(row: index) } }
             }
             HStack(spacing: 8) {
-                ForEach(rows.filter { !$0.element.isChoice }, id: \.element.id) { index, row in
+                ForEach(rows.filter { $0.element.isAction }, id: \.element.id) { index, row in
                     if case .action(let action) = row.kind {
                         Button(row.title, action: action)
                             .buttonStyle(Pill(tone: .ghost, isFocused: isFocused(index)))
-                            .onHover { if $0 { model.focusPanelRow(index) } }
+                            .onHover { if $0 { model.pointerEntered(row: index) } }
                     }
                 }
             }
@@ -40,14 +71,6 @@ struct SettingsPanel: View {
                 .padding(.top, 10)
         }
         .frame(width: 580, alignment: .leading)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .topTrailing) {
-            Button(action: model.closePanel) { Image(systemName: "xmark") }
-                .buttonStyle(Pill(tone: .ghost, isRound: true))
-                .padding(26)
-                .help("Close")
-                .accessibilityLabel("Close settings")
-        }
     }
 
     private func isFocused(_ index: Int) -> Bool {
@@ -65,8 +88,8 @@ struct SettingsPanel: View {
 }
 
 extension SettingRow {
-    var isChoice: Bool {
-        if case .choice = kind { true } else { false }
+    var isAction: Bool {
+        if case .action = kind { true } else { false }
     }
 }
 

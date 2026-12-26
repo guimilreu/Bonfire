@@ -16,11 +16,40 @@ public struct Game: Identifiable, Sendable, Equatable {
     public let lastPlayed: Date?
     public let hero: URL?
     public let cover: URL?
+    /// Square picture taken from the executable, for a game without a cover.
+    public var icon: URL?
+    /// Present when the user added this game; nil for the ones from Steam.
+    public var added: AddedGame?
+
+    /// What Finder shows for this game; nil when it has no files on this Mac.
+    public var files: URL? {
+        if let added { return isInstalled ? added.executable : nil }
+        return installFolder.map { SteamLibrary().commonFolder.appending(path: $0) }
+    }
+
+    /// Where the engine keeps what this game draws with. The games of Steam share one, as they share its environment.
+    var cacheFolder: URL { added?.cacheFolder ?? SteamLibrary.cacheFolder }
+
+    /// An added game whose executable is not where it was.
+    public var isMissing: Bool { added != nil && !isInstalled }
+}
+
+extension [Game] {
+    /// Installed ones first, and then by date of the last session.
+    public func inShelfOrder() -> [Game] {
+        sorted { a, b in
+            if a.isInstalled != b.isInstalled { return a.isInstalled }
+            let (lastA, lastB) = (a.lastPlayed ?? .distantPast, b.lastPlayed ?? .distantPast)
+            return lastA != lastB ? lastA > lastB : a.name < b.name
+        }
+    }
 }
 
 /// The library of the Steam for Windows that lives inside the `steam` prefix.
 public struct SteamLibrary: Sendable {
     public static let prefix = Prefix(name: "steam")
+
+    static var cacheFolder: URL { Storage.cache.appending(path: "steam") }
 
     public let root: URL
 
@@ -33,6 +62,7 @@ public struct SteamLibrary: Sendable {
     }
 
     public var executable: URL { root.appending(path: "steam.exe") }
+    var commonFolder: URL { root.appending(path: "steamapps/common") }
 
     /// Changes when Steam writes something that `games()` reads. Much cheaper than reading it all again.
     public func fingerprint() -> Int {
@@ -75,7 +105,7 @@ public struct SteamLibrary: Sendable {
                     installFolder: folder,
                     downloadProgress: state?.progress,
                     executables: info.executables,
-                    antiCheat: folder.flatMap(antiCheat),
+                    antiCheat: folder.flatMap { Self.antiCheat(in: commonFolder.appending(path: $0)) },
                     playtimeMinutes: played[id]?.minutes ?? 0,
                     lastPlayed: played[id]?.last,
                     hero: art["library_hero.jpg"],
@@ -83,11 +113,7 @@ public struct SteamLibrary: Sendable {
                 )
             )
         }
-        return games.sorted { a, b in
-            if a.isInstalled != b.isInstalled { return a.isInstalled }
-            let (lastA, lastB) = (a.lastPlayed ?? .distantPast, b.lastPlayed ?? .distantPast)
-            return lastA != lastB ? lastA > lastB : a.name < b.name
-        }
+        return games.inShelfOrder()
     }
 
     /// Steam keeps each piece of art either at the root of the app folder or in a subfolder named after a hash,
@@ -139,9 +165,8 @@ public struct SteamLibrary: Sendable {
     }
 
     /// Looks for the files and folders that the most common anti-cheats leave next to the game.
-    private func antiCheat(inFolder folder: String) -> String? {
+    static func antiCheat(in game: URL) -> String? {
         let fm = FileManager.default
-        let game = root.appending(path: "steamapps/common/\(folder)")
         var names = (try? fm.contentsOfDirectory(atPath: game.path)) ?? []
         // Some games keep the anti-cheat one level down, next to the executable.
         for entry in names.prefix(40) {
